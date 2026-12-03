@@ -251,13 +251,24 @@
         { name: 'Block_Data', preferred: ['BlockNo', 'BlockTyp', 'PC', 'CusName', 'Machine', 'Status', 'DateIn', 'DateUse', 'Detail'] },
         { name: 'Member_Block', preferred: ['E-Mail', 'User_Name', 'Section'] }
       ];
-      const PAGE_SIZE = 50;
+      const PAGE_SIZE = 20;
+      const VISIBLE_ROWS = 10;
       const QUERY_SIZE = 1000;
       const MEMBER_SELECT = '"ID","E-Mail","User_Name","Section_User","Section"';
       const OMIT_FIELDS = new Set(['Created', 'Modified', 'Created By', 'Modified By', 'Item Type', 'Path']);
+      const AUTO_DATE_FIELDS = new Set([
+        'datein', 'dateuse', 'ปรับเปลี่ยนเมื่อ', 'modified', 'modifiedat', 'modifieddate',
+        'สร้างเมื่อ', 'created', 'createdat', 'createddate'
+      ]);
+      const AUTO_USER_FIELDS = new Set([
+        'nameadd', 'nameuse', 'ปรับเปลี่ยนโดย', 'modifiedby', 'สร้างโดย', 'createdby'
+      ]);
+      const MODIFIED_DATE_FIELDS = new Set(['ปรับเปลี่ยนเมื่อ', 'modified', 'modifiedat', 'modifieddate']);
+      const MODIFIED_USER_FIELDS = new Set(['ปรับเปลี่ยนโดย', 'modifiedby']);
 
       let client;
       let currentUser = null;
+      let currentMemberName = '';
       let activeTable = 'Block_Data';
       let recordsByTable = { Block_Data: [], Member_Block: [] };
       let recordCounts = { Block_Data: null, Member_Block: null };
@@ -368,9 +379,14 @@
           ? data.find((item) => normalize(item[emailField]) === normalize(currentUser.email))
           : null;
         if (!member) {
+          currentMemberName = '';
           byId('member-info').textContent = 'ไม่พบอีเมลนี้ใน Member_Block';
           return false;
         }
+        const userNameField = fields.find((field) => normalize(field) === 'username');
+        currentMemberName = userNameField && member[userNameField]
+          ? String(member[userNameField]).trim()
+          : '';
         const details = fields
           .filter((field) => normalize(field).includes('section') || normalize(field).includes('username'))
           .map((field) => member[field] ? `${field}: ${member[field]}` : '')
@@ -535,6 +551,20 @@
         byId('status-summaries').classList.toggle('hidden', !hasSummary);
       }
 
+      function fitTableViewport() {
+        const wrap = byId('table-wrap');
+        const table = wrap.querySelector('table');
+        const rows = table && table.tBodies.length ? Array.from(table.tBodies[0].rows) : [];
+        if (!table || rows.length <= VISIBLE_ROWS) {
+          wrap.style.maxHeight = '';
+          return;
+        }
+        const headerHeight = table.tHead.getBoundingClientRect().height;
+        const rowsHeight = rows.slice(0, VISIBLE_ROWS)
+          .reduce((height, row) => height + row.getBoundingClientRect().height, 0);
+        wrap.style.maxHeight = `${Math.ceil(headerHeight + rowsHeight + 2)}px`;
+      }
+
       function renderTable() {
         const statusColumn = renderColumnFilter('status-filter', 'status', 'ทุกสถานะ');
         const blockTypColumn = renderColumnFilter('blocktyp-filter', 'blocktyp', 'ทุกประเภท');
@@ -611,7 +641,10 @@
           tbody.appendChild(tr);
         }
         table.appendChild(tbody);
-        byId('table-wrap').replaceChildren(table);
+        const tableWrap = byId('table-wrap');
+        tableWrap.replaceChildren(table);
+        tableWrap.scrollTop = 0;
+        fitTableViewport();
         byId('range').textContent = filteredRecords.length
           ? `แสดง ${start + 1}-${Math.min(start + PAGE_SIZE, filteredRecords.length)} จาก ${filteredRecords.length.toLocaleString('th-TH')} รายการ`
           : '0 รายการ';
@@ -649,17 +682,70 @@
         setStatus('');
       }
 
-      function editableFields() {
-        return columnsFor(activeTable).filter((column) =>
-          column !== 'ID' && column !== 'Id' && !OMIT_FIELDS.has(column)
-        );
+      function editableFields(record) {
+        return columnsFor(activeTable).filter((column) => {
+          if (column === 'ID' || column === 'Id') return false;
+          if (!OMIT_FIELDS.has(column)) return true;
+          if (activeTable !== 'Block_Data') return false;
+          return record
+            ? isModifiedDateField(column) || isModifiedUserField(column)
+            : isAutoDateField(column) || isAutoUserField(column);
+        });
+      }
+
+      function isAutoDateField(column) {
+        return AUTO_DATE_FIELDS.has(normalizeFieldName(column));
+      }
+
+      function isAutoUserField(column) {
+        return AUTO_USER_FIELDS.has(normalizeFieldName(column));
+      }
+
+      function isModifiedDateField(column) {
+        return MODIFIED_DATE_FIELDS.has(normalizeFieldName(column));
+      }
+
+      function isModifiedUserField(column) {
+        return MODIFIED_USER_FIELDS.has(normalizeFieldName(column));
+      }
+
+      function normalizeFieldName(value) {
+        return normalize(value).replace(/^[\u0E3A\u0E4C]+/, '');
+      }
+
+      function currentDateValue() {
+        const today = new Date();
+        const year = today.getFullYear();
+        const month = String(today.getMonth() + 1).padStart(2, '0');
+        const day = String(today.getDate()).padStart(2, '0');
+        return `${year}-${month}-${day}`;
+      }
+
+      function selectOptionsFor(column, currentValue) {
+        const values = new Set(recordsByTable.Block_Data
+          .map((record) => display(record[column]))
+          .filter((value) => value !== '—' && value.trim() !== ''));
+        const fieldName = normalizeFieldName(column);
+        if (fieldName === 'status') values.add('ถูกใช้งาน');
+        if (fieldName === 'statusnew') values.add('OK');
+        if (currentValue !== null && currentValue !== undefined && String(currentValue).trim() !== '') {
+          values.add(display(currentValue));
+        }
+        return [...values].sort((left, right) => left.localeCompare(right, 'th'));
       }
 
       function openForm(record) {
         editingId = record ? record.ID : null;
-        const fields = editableFields();
+        const fields = editableFields(record);
         if (!fields.length) {
           showMessage('ไม่พบคอลัมน์ที่แก้ไขได้ในตารางนี้', true);
+          return;
+        }
+        const isBlockDataAdd = activeTable === 'Block_Data' && !record;
+        const isBlockDataEdit = activeTable === 'Block_Data' && Boolean(record);
+        if ((isBlockDataAdd && fields.some(isAutoUserField) ||
+          isBlockDataEdit && fields.some(isModifiedUserField)) && !currentMemberName) {
+          showMessage('ไม่พบ User_Name ของผู้เข้าใช้งานใน Member_Block', true);
           return;
         }
         byId('dialog-title').textContent = record
@@ -673,14 +759,53 @@
           const label = document.createElement('label');
           label.textContent = field;
           label.htmlFor = `field-${field}`;
-          const input = /detail|comment|remark|note/i.test(field)
-            ? document.createElement('textarea')
-            : document.createElement('input');
+          const fieldName = normalizeFieldName(field);
+          const isStatusNew = isBlockDataAdd && fieldName === 'statusnew';
+          const isSelect = activeTable === 'Block_Data' &&
+            ['blocktyp', 'machine', 'status', 'statusnew'].includes(fieldName) &&
+            !(isBlockDataAdd && isStatusNew);
+          const isDate = isBlockDataAdd && isAutoDateField(field) ||
+            isBlockDataEdit && isModifiedDateField(field);
+          const isUser = isBlockDataAdd && isAutoUserField(field) ||
+            isBlockDataEdit && isModifiedUserField(field);
+          const input = isSelect
+            ? document.createElement('select')
+            : /detail|comment|remark|note/i.test(field)
+              ? document.createElement('textarea')
+              : document.createElement('input');
           input.id = `field-${field}`;
           input.dataset.column = field;
-          input.value = record && record[field] !== null && record[field] !== undefined
-            ? String(record[field])
-            : '';
+          if (isSelect) {
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = 'เลือก...';
+            input.appendChild(placeholder);
+            selectOptionsFor(field, record && record[field]).forEach((value) => {
+              const option = document.createElement('option');
+              option.value = value;
+              option.textContent = value;
+              input.appendChild(option);
+            });
+            if (record && record[field] !== null && record[field] !== undefined) {
+              input.value = display(record[field]);
+            } else if (isBlockDataAdd && fieldName === 'status') {
+              input.value = 'ถูกใช้งาน';
+            }
+          } else if (isDate) {
+            input.type = 'date';
+            input.value = currentDateValue();
+            input.readOnly = true;
+          } else if (isUser) {
+            input.value = currentMemberName;
+            input.readOnly = true;
+          } else if (isStatusNew) {
+            input.value = 'OK';
+            input.readOnly = true;
+          } else {
+            input.value = record && record[field] !== null && record[field] !== undefined
+              ? String(record[field])
+              : '';
+          }
           wrapper.append(label, input);
           container.appendChild(wrapper);
         });
@@ -715,6 +840,12 @@
         byId('form-fields').querySelectorAll('[data-column]').forEach((input) => {
           payload[input.dataset.column] = input.value === '' ? null : input.value;
         });
+        if (editingId && activeTable === 'Block_Data') {
+          columnsFor(activeTable).forEach((column) => {
+            if (isModifiedDateField(column)) payload[column] = currentDateValue();
+            if (isModifiedUserField(column)) payload[column] = currentMemberName;
+          });
+        }
 
         byId('save-button').disabled = true;
         try {
@@ -766,6 +897,7 @@
       byId('search').addEventListener('input', () => { page = 1; renderTable(); });
       byId('status-filter').addEventListener('change', () => { page = 1; renderTable(); });
       byId('blocktyp-filter').addEventListener('change', () => { page = 1; renderTable(); });
+      window.addEventListener('resize', fitTableViewport);
       byId('add-button').addEventListener('click', () => openForm(null));
       byId('refresh-button').addEventListener('click', () => { void refreshActiveTable(); });
       byId('export-button').addEventListener('click', downloadCsv);
