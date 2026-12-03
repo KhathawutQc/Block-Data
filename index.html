@@ -64,12 +64,12 @@
     input, select, textarea { background: #0d1117; color: var(--text); }
     input[type="search"] { width: 100%; }
     .tabs { margin-bottom: 12px; }
-    .table-wrap { border: 1px solid var(--border); border-radius: 6px; margin-top: 14px; overflow: auto; }
+    .table-wrap { border: 2px solid #52677f; border-radius: 6px; margin-top: 14px; overflow: auto; }
     table { border-collapse: collapse; min-width: 900px; width: 100%; }
     th, td { border-bottom: 1px solid var(--border); padding: 9px 11px; text-align: left; vertical-align: top; }
     th { background: #25364b; border-bottom: 2px solid #6ea8fe; color: #e6edf3; font-weight: 700; position: sticky; top: 0; white-space: nowrap; }
     .status-summaries { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 14px 0; }
-    .status-summary { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; margin: 0; min-width: 0; padding: 14px; }
+    .status-summary { background: var(--surface); border: 2px solid #52677f; border-radius: 8px; margin: 0; min-width: 0; padding: 14px; }
     .status-summary h2 { font-size: 16px; margin: 0 0 10px; }
     .status-summary-table { min-width: 0; width: 100%; }
     .status-summary-table th { position: static; }
@@ -99,9 +99,10 @@
     .dialog h2 { margin: 0 0 14px; }
     .form-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .field { min-width: 0; }
-    .field input, .field textarea { width: 100%; }
+    .field input, .field select, .field textarea { width: 100%; }
     .field textarea { min-height: 74px; resize: vertical; }
     .dialog-actions { border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; padding-top: 14px; }
+    button.danger { background: #7a2c32; border-color: #a3454c; color: #fff; }
     @media (max-width: 650px) {
       header { padding: 18px 14px; }
       main { padding: 10px; }
@@ -233,6 +234,7 @@
       <form id="edit-form">
         <div id="form-fields" class="form-grid"></div>
         <div class="dialog-actions">
+          <button id="delete-button" class="danger hidden" type="button">ลบรายการ</button>
           <button id="cancel-button" class="secondary" type="button">ยกเลิก</button>
           <button id="save-button" type="submit">บันทึก</button>
         </div>
@@ -248,13 +250,22 @@
       const SUPABASE_URL = 'https://segrgfxfzpmqrihgbvjh.supabase.co';
       const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_bFs0GrszKCe8UcBYMR6mmA_caB4ndQp';
       const TABLES = [
-        { name: 'Block_Data', preferred: ['BlockNo', 'BlockTyp', 'PC', 'CusName', 'Machine', 'Status', 'DateIn', 'DateUse', 'Detail'] },
+        { name: 'Block_Data', preferred: ['BlockNo', 'PC', 'CusName', 'BlockTyp', 'Machine', 'Status', 'DateIn', 'DateUse'] },
         { name: 'Member_Block', preferred: ['E-Mail', 'User_Name', 'Section'] }
       ];
       const PAGE_SIZE = 20;
       const VISIBLE_ROWS = 10;
       const QUERY_SIZE = 1000;
-      const MEMBER_SELECT = '"ID","E-Mail","User_Name","Section_User","Section"';
+      const QUERY_BATCH_SIZE = 8;
+      const MEMBER_FIELDS = ['ID', 'E-Mail', 'User_Name', 'Section_User', 'Section'];
+      const BLOCK_DATA_FIELDS = [
+        'ID', 'DateIn', 'DateUse', '์NameAdd', 'NameUse', 'ฺBlockNo', 'ฺBlockTyp', 'PC',
+        'Detail', 'DatePM', 'Status', 'BlockComment', 'ปรับเปลี่ยนเมื่อ', 'ปรับเปลี่ยนโดย',
+        'CusName', 'สร้างโดย', 'UserAW', 'สร้างเมื่อ', 'Image1', 'Machine', 'PNComment',
+        'DatePN', 'UserPN', 'Status_New'
+      ];
+      const MEMBER_SELECT = MEMBER_FIELDS.map((field) => `"${field.replace(/"/g, '""')}"`).join(',');
+      const BLOCK_DATA_SELECT = BLOCK_DATA_FIELDS.map((field) => `"${field.replace(/"/g, '""')}"`).join(',');
       const OMIT_FIELDS = new Set(['Created', 'Modified', 'Created By', 'Modified By', 'Item Type', 'Path']);
       const AUTO_DATE_FIELDS = new Set([
         'datein', 'dateuse', 'ปรับเปลี่ยนเมื่อ', 'modified', 'modifiedat', 'modifieddate',
@@ -301,6 +312,15 @@
         messageBox.classList.remove('hidden');
       }
 
+      function renderTableLoading() {
+        const loading = document.createElement('p');
+        loading.className = 'muted';
+        loading.setAttribute('role', 'status');
+        loading.textContent = 'กำลังโหลดข้อมูล...';
+        byId('table-wrap').replaceChildren(loading);
+        byId('range').textContent = '';
+      }
+
       function errorText(error) {
         return error && error.message ? error.message : String(error);
       }
@@ -340,29 +360,58 @@
           );
           if (match) selected.push(match);
         }
-        for (const column of available) {
-          if (selected.length >= 8) break;
-          if (!selected.includes(column)) selected.push(column);
+        if (activeTable !== 'Block_Data') {
+          for (const column of available) {
+            if (selected.length >= 8) break;
+            if (!selected.includes(column)) selected.push(column);
+          }
         }
         return selected;
       }
 
       async function loadTable(tableName) {
         const allRecords = [];
-        const selectedColumns = tableName === 'Member_Block' ? MEMBER_SELECT : '*';
-        for (let from = 0; ; from += QUERY_SIZE) {
-          const { data, error } = await client
-            .from(tableName)
-            .select(selectedColumns)
-            .order('ID', { ascending: true })
-            .range(from, from + QUERY_SIZE - 1);
-          if (error) throw error;
-          allRecords.push(...(data || []));
-          if (!data || data.length < QUERY_SIZE) break;
+        const selectedFields = tableName === 'Member_Block' ? MEMBER_FIELDS : BLOCK_DATA_FIELDS;
+        const selectedColumns = tableName === 'Member_Block' ? MEMBER_SELECT : BLOCK_DATA_SELECT;
+        const countRequest = client
+          .from(tableName)
+          .select(selectedColumns, { count: 'exact', head: true });
+        const firstBatchSize = tableName === 'Block_Data' ? QUERY_BATCH_SIZE : 1;
+        const firstOffsets = Array.from({ length: firstBatchSize }, (_, index) =>
+          index * QUERY_SIZE
+        );
+        const fetchPage = (from) => client
+          .from(tableName)
+          .select(selectedColumns)
+          .order('ID', { ascending: true })
+          .range(from, from + QUERY_SIZE - 1);
+        const [countResult, firstResults] = await Promise.all([
+          countRequest,
+          Promise.all(firstOffsets.map(fetchPage))
+        ]);
+        if (countResult.error) throw countResult.error;
+        const { count } = countResult;
+        if (count === null) throw new Error(`ไม่สามารถอ่านยอดรวมจาก ${tableName} ได้`);
+
+        const pageCount = Math.ceil(count / QUERY_SIZE);
+        const appendResults = (results) => {
+          results.forEach(({ data, error }) => {
+            if (error) throw error;
+            allRecords.push(...(data || []));
+          });
+        };
+        appendResults(firstResults.slice(0, Math.min(pageCount, firstBatchSize)));
+        for (let batchStart = firstBatchSize; batchStart < pageCount; batchStart += QUERY_BATCH_SIZE) {
+          const batchSize = Math.min(QUERY_BATCH_SIZE, pageCount - batchStart);
+          const offsets = Array.from({ length: batchSize }, (_, index) =>
+            (batchStart + index) * QUERY_SIZE
+          );
+          const results = await Promise.all(offsets.map(fetchPage));
+          appendResults(results);
         }
         recordsByTable[tableName] = allRecords;
         recordCounts[tableName] = allRecords.length;
-        columnKeys[tableName] = allRecords.length ? Object.keys(allRecords[0]) : [];
+        columnKeys[tableName] = selectedFields;
       }
 
       async function loadMemberInfo() {
@@ -577,6 +626,7 @@
           (!selectedBlockTyp || display(record[blockTypColumn]) === selectedBlockTyp) &&
           (!needle || Object.values(record).some((value) => normalize(display(value)).includes(needle)))
         );
+        page = Math.min(page, Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE)));
         const start = (page - 1) * PAGE_SIZE;
         const visible = filteredRecords.slice(start, start + PAGE_SIZE);
         const columns = chooseColumns();
@@ -657,11 +707,14 @@
 
       async function refreshActiveTable() {
         setStatus(`กำลังโหลด ${activeTable} จาก Supabase...`);
+        renderTableLoading();
         try {
           await loadTable(activeTable);
           renderTable();
+          byId('message').classList.add('hidden');
           setStatus(`โหลด ${records().length.toLocaleString('th-TH')} รายการจาก ${activeTable} แล้ว`);
         } catch (error) {
+          showMessage(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
           setStatus(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
         }
       }
@@ -673,12 +726,21 @@
           await client.auth.signOut();
           throw new Error('อีเมลนี้ไม่มีอยู่ใน Member_Block จึงไม่ได้รับอนุญาตให้เข้าใช้งาน');
         }
-        await loadTable(activeTable);
         byId('login-panel').classList.add('hidden');
         byId('app-panel').classList.remove('hidden');
         byId('header-userbar').classList.remove('hidden');
         byId('user-email').textContent = user.email || user.id;
+        renderTabs();
+        renderTableLoading();
+        setStatus('กำลังโหลดข้อมูล...');
+        try {
+          await loadTable(activeTable);
+        } catch (error) {
+          showMessage(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
+          throw error;
+        }
         renderTable();
+        byId('message').classList.add('hidden');
         setStatus('');
       }
 
@@ -736,12 +798,29 @@
 
       function openForm(record) {
         editingId = record ? record.ID : null;
+        const isBlockDataAdd = activeTable === 'Block_Data' && !record;
         const fields = editableFields(record);
         if (!fields.length) {
           showMessage('ไม่พบคอลัมน์ที่แก้ไขได้ในตารางนี้', true);
           return;
         }
-        const isBlockDataAdd = activeTable === 'Block_Data' && !record;
+        if (activeTable === 'Block_Data') {
+          const moveAfter = (fieldName, anchorName) => {
+            const fieldIndex = fields.findIndex((field) => normalizeFieldName(field) === fieldName);
+            const anchorIndex = fields.findIndex((field) => normalizeFieldName(field) === anchorName);
+            if (fieldIndex < 0 || anchorIndex < 0 || fieldIndex === anchorIndex) return;
+            const [field] = fields.splice(fieldIndex, 1);
+            const updatedAnchorIndex = fields.findIndex((item) => normalizeFieldName(item) === anchorName);
+            fields.splice(updatedAnchorIndex + 1, 0, field);
+          };
+          moveAfter('machine', 'status');
+          moveAfter('detail', 'blockcomment');
+          const datePmIndex = fields.findIndex((field) => normalizeFieldName(field) === 'datepm');
+          const customerIndex = fields.findIndex((field) => normalizeFieldName(field) === 'cusname');
+          if (datePmIndex >= 0 && customerIndex >= 0) {
+            [fields[datePmIndex], fields[customerIndex]] = [fields[customerIndex], fields[datePmIndex]];
+          }
+        }
         const isBlockDataEdit = activeTable === 'Block_Data' && Boolean(record);
         if ((isBlockDataAdd && fields.some(isAutoUserField) ||
           isBlockDataEdit && fields.some(isModifiedUserField)) && !currentMemberName) {
@@ -751,6 +830,7 @@
         byId('dialog-title').textContent = record
           ? `แก้ไขรายการ #${record.ID}`
           : `เพิ่มรายการ: ${activeTable}`;
+        byId('delete-button').classList.toggle('hidden', !record);
         const container = byId('form-fields');
         container.replaceChildren();
         fields.forEach((field) => {
@@ -851,21 +931,68 @@
         try {
           let result;
           if (editingId) {
-            result = await client.from(activeTable).update(payload).eq('ID', editingId).select('ID');
+            result = await client.from(activeTable).update(payload).eq('ID', editingId).select();
           } else {
-            result = await client.from(activeTable).insert(payload).select('ID');
+            result = await client.from(activeTable).insert(payload).select();
           }
           if (result.error) throw result.error;
           if (!result.data || !result.data.length) {
             throw new Error('ไม่มีรายการถูกบันทึก ตรวจสอบ RLS policy และสิทธิ์ของบัญชี');
           }
+          const savedRecord = result.data[0];
+          const tableRecords = recordsByTable[activeTable];
+          if (editingId) {
+            const index = tableRecords.findIndex((record) => String(record.ID) === String(editingId));
+            if (index >= 0) {
+              tableRecords[index] = savedRecord;
+            } else {
+              tableRecords.push(savedRecord);
+            }
+          } else {
+            tableRecords.push(savedRecord);
+            page = Math.ceil(tableRecords.length / PAGE_SIZE);
+          }
+          recordCounts[activeTable] = tableRecords.length;
           closeForm();
           byId('message').classList.add('hidden');
-          await refreshActiveTable();
+          renderTable();
+          setStatus(`บันทึกแล้ว · ${tableRecords.length.toLocaleString('th-TH')} รายการใน ${activeTable}`);
         } catch (error) {
           showMessage(`บันทึกไม่สำเร็จ: ${errorText(error)}`, true);
         } finally {
           byId('save-button').disabled = false;
+        }
+      }
+
+      async function deleteRecord() {
+        if (editingId === null) return;
+        const id = editingId;
+        const tableName = activeTable;
+        if (!window.confirm(`ยืนยันลบรายการ #${id} จาก ${tableName} หรือไม่? การลบไม่สามารถย้อนกลับได้`)) {
+          return;
+        }
+
+        byId('delete-button').disabled = true;
+        try {
+          const result = await client.from(tableName)
+            .delete()
+            .eq('ID', id)
+            .select('ID');
+          if (result.error) throw result.error;
+          if (!result.data || !result.data.length) {
+            throw new Error('ไม่มีรายการถูกลบ ตรวจสอบ RLS policy และสิทธิ์ของบัญชี');
+          }
+          const tableRecords = recordsByTable[tableName];
+          recordsByTable[tableName] = tableRecords.filter((record) => String(record.ID) !== String(id));
+          recordCounts[tableName] = recordsByTable[tableName].length;
+          closeForm();
+          byId('message').classList.add('hidden');
+          renderTable();
+          setStatus(`ลบรายการ #${id} แล้ว · ${recordCounts[tableName].toLocaleString('th-TH')} รายการใน ${tableName}`);
+        } catch (error) {
+          showMessage(`ลบไม่สำเร็จ: ${errorText(error)}`, true);
+        } finally {
+          byId('delete-button').disabled = false;
         }
       }
 
@@ -901,6 +1028,7 @@
       byId('add-button').addEventListener('click', () => openForm(null));
       byId('refresh-button').addEventListener('click', () => { void refreshActiveTable(); });
       byId('export-button').addEventListener('click', downloadCsv);
+      byId('delete-button').addEventListener('click', () => { void deleteRecord(); });
       byId('previous').addEventListener('click', () => { page = Math.max(1, page - 1); renderTable(); });
       byId('next').addEventListener('click', () => { page++; renderTable(); });
       byId('cancel-button').addEventListener('click', closeForm);
