@@ -446,6 +446,15 @@
         return applyTableFilters(query, tableName, filters);
       }
 
+      async function preloadPublicUsersConfig() {
+        const { error } = await client
+          .from('app_config')
+          .select('value')
+          .eq('key', 'users')
+          .limit(1);
+        if (error) throw error;
+      }
+
       async function loadTable(tableName) {
         const requestId = ++tableRequestId;
         const selectedFields = tableName === 'Member_Block' ? MEMBER_FIELDS : BLOCK_DATA_FIELDS;
@@ -1197,7 +1206,12 @@
           }
         } else {
           byId('login-panel').classList.remove('hidden');
-          setStatus('กรุณาเข้าสู่ระบบด้วยบัญชีที่ได้รับเชิญใน Supabase Auth');
+          try {
+            await preloadPublicUsersConfig();
+            setStatus('กรุณาเข้าสู่ระบบด้วยบัญชีที่ได้รับเชิญใน Supabase Auth');
+          } catch (configError) {
+            setStatus(`โหลดการตั้งค่าก่อนเข้าสู่ระบบไม่สำเร็จ: ${errorText(configError)}`, true);
+          }
         }
       })();
     })();
