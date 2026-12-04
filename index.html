@@ -291,6 +291,8 @@
       let page = 1;
       let editingId = null;
       let filteredRecords = [];
+      let snapshotPollInProgress = false;
+      let snapshotPollWarningShown = false;
 
       const byId = (id) => document.getElementById(id);
       const tableConfig = () => TABLES.find((table) => table.name === activeTable);
@@ -389,6 +391,26 @@
         } catch (storageError) {
           console.warn('ไม่สามารถล้าง Cache ใน localStorage ได้:', storageError);
         }
+      }
+
+      async function sbFetch(path, options = {}) {
+        const { data: { session }, error: sessionError } = await client.auth.getSession();
+        if (sessionError) throw sessionError;
+        const token = session ? session.access_token : SUPABASE_PUBLISHABLE_KEY;
+        const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+          ...options,
+          headers: {
+            apikey: SUPABASE_PUBLISHABLE_KEY,
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            ...(options.headers || {})
+          }
+        });
+        if (!response.ok) {
+          const responseText = await response.text();
+          throw new Error(`HTTP ${response.status}${responseText ? `: ${responseText}` : ''}`);
+        }
+        return response.json();
       }
 
       async function loadTable(tableName, forceRefresh = false) {
@@ -1109,6 +1131,47 @@
           setStatus('กรุณาเข้าสู่ระบบด้วยบัญชีที่ได้รับเชิญใน Supabase Auth');
         }
       })();
+
+      window.setInterval(async () => {
+        if (
+          snapshotPollInProgress ||
+          !currentUser ||
+          activeTable !== 'Block_Data' ||
+          !byId('modal').classList.contains('hidden')
+        ) return;
+
+        snapshotPollInProgress = true;
+        try {
+          const meta = await sbFetch('block_snapshot?select=version&id=eq.1');
+          if (!Array.isArray(meta) || !meta[0]) {
+            throw new Error('ไม่พบ version ของ block_snapshot');
+          }
+          const cachedVersion = localStorage.getItem(SNAPSHOT_VERSION_KEY);
+          if (cachedVersion === null || Number(cachedVersion) !== Number(meta[0].version)) {
+            if (
+              !currentUser ||
+              activeTable !== 'Block_Data' ||
+              !byId('modal').classList.contains('hidden')
+            ) return;
+            await loadTable('Block_Data', true);
+            if (
+              !currentUser ||
+              activeTable !== 'Block_Data' ||
+              !byId('modal').classList.contains('hidden')
+            ) return;
+            renderTable();
+            setStatus(`อัปเดตข้อมูลล่าสุดอัตโนมัติ (${records().length.toLocaleString('th-TH')} รายการ)`);
+          }
+          snapshotPollWarningShown = false;
+        } catch (error) {
+          if (!snapshotPollWarningShown) {
+            console.warn('ตรวจสอบ Snapshot อัตโนมัติไม่สำเร็จ:', error);
+            snapshotPollWarningShown = true;
+          }
+        } finally {
+          snapshotPollInProgress = false;
+        }
+      }, 20000);
     })();
   </script>
 </body>
