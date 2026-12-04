@@ -197,11 +197,11 @@
       <section class="panel">
         <div id="status-summaries" class="status-summaries hidden">
           <section id="status-summary" class="status-summary hidden" aria-labelledby="status-summary-title">
-            <h2 id="status-summary-title">สรุปจำนวนตาม Status (หน้านี้)</h2>
+            <h2 id="status-summary-title">สรุปจำนวนตาม Status (ทั้งหมด)</h2>
             <div id="status-summary-table"></div>
           </section>
           <section id="blank-status-summary" class="status-summary hidden" aria-labelledby="blank-status-summary-title">
-            <h2 id="blank-status-summary-title">จำนวน Status ว่างแยกตาม BlockTyp (หน้านี้)</h2>
+            <h2 id="blank-status-summary-title">จำนวน Status ว่างแยกตาม BlockTyp</h2>
             <div id="blank-status-summary-table"></div>
           </section>
         </div>
@@ -209,10 +209,8 @@
           <div class="filters">
             <input id="search" class="search" placeholder="ค้นหาข้อมูล..." type="search">
             <div class="filter-selects">
-              <input id="status-filter" class="column-filter hidden" list="status-filter-options" placeholder="กรองสถานะ" aria-label="กรองตามสถานะ">
-              <datalist id="status-filter-options"></datalist>
-              <input id="blocktyp-filter" class="column-filter hidden" list="blocktyp-filter-options" placeholder="กรอง BlockTyp" aria-label="กรองตาม BlockTyp">
-              <datalist id="blocktyp-filter-options"></datalist>
+              <select id="status-filter" class="column-filter hidden" aria-label="กรองตามสถานะ"></select>
+              <select id="blocktyp-filter" class="column-filter hidden" aria-label="กรองตาม BlockTyp"></select>
             </div>
           </div>
           <div class="actions">
@@ -259,18 +257,9 @@
         { name: 'Block_Data', preferred: ['BlockNo', 'PC', 'CusName', 'BlockTyp', 'Machine', 'Status', 'DateIn', 'DateUse'] },
         { name: 'Member_Block', preferred: ['E-Mail', 'User_Name', 'Section'] }
       ];
-      const PAGE_SIZE = 50;
+      const PAGE_SIZE = 20;
       const VISIBLE_ROWS = 10;
-      const QUERY_SIZE = 1000;
-      const QUERY_BATCH_SIZE = 8;
       const MEMBER_FIELDS = ['ID', 'E-Mail', 'User_Name', 'Section_User', 'Section'];
-      const SEARCH_FIELDS = {
-        Block_Data: [
-          'BlockNo', 'PC', 'CusName', 'BlockTyp', 'Machine', 'Status',
-          'Detail', 'BlockComment', 'NameUse', 'NameAdd', 'UserAW', 'PNComment', 'UserPN', 'Status_New'
-        ],
-        Member_Block: ['E-Mail', 'User_Name', 'Section_User', 'Section']
-      };
       const BLOCK_DATA_FIELDS = [
         'ID', 'DateIn', 'DateUse', '์NameAdd', 'NameUse', 'ฺBlockNo', 'ฺBlockTyp', 'PC',
         'Detail', 'DatePM', 'Status', 'BlockComment', 'ปรับเปลี่ยนเมื่อ', 'ปรับเปลี่ยนโดย',
@@ -279,6 +268,8 @@
       ];
       const MEMBER_SELECT = MEMBER_FIELDS.map((field) => `"${field.replace(/"/g, '""')}"`).join(',');
       const BLOCK_DATA_SELECT = BLOCK_DATA_FIELDS.map((field) => `"${field.replace(/"/g, '""')}"`).join(',');
+      const SNAPSHOT_VERSION_KEY = 'block_data_snapshot_version_v1';
+      const SNAPSHOT_DATA_KEY = 'block_data_snapshot_payload_v1';
       const OMIT_FIELDS = new Set(['Created', 'Modified', 'Created By', 'Modified By', 'Item Type', 'Path']);
       const AUTO_DATE_FIELDS = new Set([
         'datein', 'dateuse', 'ปรับเปลี่ยนเมื่อ', 'modified', 'modifiedat', 'modifieddate',
@@ -298,13 +289,11 @@
       let recordCounts = { Block_Data: null, Member_Block: null };
       let columnKeys = { Block_Data: [], Member_Block: [] };
       let page = 1;
-      let tableRequestId = 0;
-      let searchTimer;
       let editingId = null;
       let filteredRecords = [];
 
       const byId = (id) => document.getElementById(id);
-      const tableConfig = (tableName) => TABLES.find((table) => table.name === (tableName || activeTable));
+      const tableConfig = () => TABLES.find((table) => table.name === activeTable);
       const records = () => recordsByTable[activeTable];
 
       function setStatus(message, isError) {
@@ -365,17 +354,17 @@
         return data.length ? Object.keys(data[0]) : [];
       }
 
-      function chooseColumns(tableName) {
-        const available = columnsFor(tableName);
+      function chooseColumns() {
+        const available = columnsFor(activeTable);
         const selected = [];
-        for (const preferred of tableConfig(tableName).preferred) {
+        for (const preferred of tableConfig().preferred) {
           if (selected.length >= 8) break;
           const match = available.find((column) =>
             !selected.includes(column) && normalize(column).includes(normalize(preferred))
           );
           if (match) selected.push(match);
         }
-        if (tableName !== 'Block_Data') {
+        if (activeTable !== 'Block_Data') {
           for (const column of available) {
             if (selected.length >= 8) break;
             if (!selected.includes(column)) selected.push(column);
@@ -384,114 +373,100 @@
         return selected;
       }
 
-      function selectColumnsFor(tableName) {
-        const columns = [...new Set(['ID', ...chooseColumns(tableName)])];
-        return columns.map((field) => `"${field.replace(/"/g, '""')}"`).join(',');
+      function saveSnapshotCache(version, data) {
+        try {
+          localStorage.setItem(SNAPSHOT_DATA_KEY, JSON.stringify(data));
+          localStorage.setItem(SNAPSHOT_VERSION_KEY, String(version));
+        } catch (storageError) {
+          console.warn('พื้นที่ localStorage เต็ม ข้ามการบันทึก Cache:', storageError);
+        }
       }
 
-      function actualColumn(tableName, fieldName) {
-        return columnsFor(tableName).find((field) =>
-          normalizeFieldName(field) === normalizeFieldName(fieldName)
-        );
+      function clearSnapshotCache() {
+        try {
+          localStorage.removeItem(SNAPSHOT_DATA_KEY);
+          localStorage.removeItem(SNAPSHOT_VERSION_KEY);
+        } catch (storageError) {
+          console.warn('ไม่สามารถล้าง Cache ใน localStorage ได้:', storageError);
+        }
       }
 
-      function filterColumnName(fieldName) {
-        return /^[A-Za-z_][A-Za-z0-9_]*$/.test(fieldName)
-          ? fieldName
-          : `"${fieldName.replace(/"/g, '""')}"`;
-      }
+      async function loadTable(tableName, forceRefresh = false) {
+        if (tableName === 'Member_Block') {
+          const { data, error } = await client
+            .from('Member_Block')
+            .select(MEMBER_SELECT)
+            .order('ID', { ascending: true });
+          if (error) throw error;
+          recordsByTable.Member_Block = data || [];
+          recordCounts.Member_Block = recordsByTable.Member_Block.length;
+          columnKeys.Member_Block = MEMBER_FIELDS;
+          return;
+        }
 
-      function applyTableFilters(query, tableName, filters) {
-        if (tableName === 'Block_Data') {
-          const statusColumn = actualColumn(tableName, 'Status');
-          const blockTypColumn = actualColumn(tableName, 'BlockTyp');
-          if (filters.status && statusColumn) {
-            query = filters.status === '—'
-              ? query.is(filterColumnName(statusColumn), null)
-              : query.eq(filterColumnName(statusColumn), filters.status);
+        const { data: meta, error: metaError } = await client
+          .from('block_snapshot')
+          .select('version, updated_at')
+          .eq('id', 1)
+          .single();
+        if (metaError) throw metaError;
+
+        let cachedVersion = null;
+        let cachedPayload = null;
+        try {
+          cachedVersion = localStorage.getItem(SNAPSHOT_VERSION_KEY);
+          cachedPayload = localStorage.getItem(SNAPSHOT_DATA_KEY);
+        } catch (storageError) {
+          console.warn('ไม่สามารถอ่าน Cache จาก localStorage ได้:', storageError);
+        }
+
+        if (!forceRefresh && cachedVersion && Number(cachedVersion) === Number(meta.version) && cachedPayload) {
+          try {
+            const parsed = JSON.parse(cachedPayload);
+            if (Array.isArray(parsed)) {
+              recordsByTable.Block_Data = parsed;
+              recordCounts.Block_Data = parsed.length;
+              columnKeys.Block_Data = BLOCK_DATA_FIELDS;
+              return;
+            }
+            console.warn('ข้อมูล Cache ของ Block_Data ไม่ถูกต้อง จะโหลดจาก Server ใหม่');
+          } catch (cacheError) {
+            console.warn('อ่าน Cache ของ Block_Data ไม่สำเร็จ จะโหลดจาก Server ใหม่:', cacheError);
           }
-          if (filters.blockTyp && blockTypColumn) {
-            query = filters.blockTyp === '—'
-              ? query.is(filterColumnName(blockTypColumn), null)
-              : query.eq(filterColumnName(blockTypColumn), filters.blockTyp);
-          }
         }
 
-        const term = String(filters.search || '').trim()
-          .replace(/\\/g, '\\\\')
-          .replace(/"/g, '\\"');
-        if (!term) return query;
-        const searchPattern = `"*${term}*"`;
-        const searchFilters = SEARCH_FIELDS[tableName]
-          .map((fieldName) => actualColumn(tableName, fieldName))
-          .filter(Boolean)
-          .map((fieldName) => `${filterColumnName(fieldName)}.ilike.${searchPattern}`);
-        if (/^\d+$/.test(term)) {
-          searchFilters.unshift(`ID.eq.${term}`);
-        }
-        return searchFilters.length ? query.or(searchFilters.join(',')) : query;
-      }
+        const { data: snap, error: snapError } = await client
+          .from('block_snapshot')
+          .select('payload')
+          .eq('id', 1)
+          .single();
+        if (snapError) throw snapError;
 
-      function tableFilters(tableName) {
-        return {
-          search: byId('search').value,
-          status: tableName === 'Block_Data' ? byId('status-filter').value : '',
-          blockTyp: tableName === 'Block_Data' ? byId('blocktyp-filter').value : ''
-        };
-      }
-
-      function tableQuery(tableName, selectedColumns, filters, includeCount) {
-        const options = includeCount ? { count: 'exact' } : undefined;
-        const query = client.from(tableName).select(selectedColumns, options);
-        return applyTableFilters(query, tableName, filters);
-      }
-
-      async function preloadPublicUsersConfig() {
-        const { error } = await client
-          .from('app_config')
-          .select('value')
-          .eq('key', 'users')
-          .limit(1);
-        if (error) throw error;
-      }
-
-      async function loadTable(tableName) {
-        const requestId = ++tableRequestId;
-        const selectedFields = tableName === 'Member_Block' ? MEMBER_FIELDS : BLOCK_DATA_FIELDS;
-        columnKeys[tableName] = selectedFields;
-        const from = (page - 1) * PAGE_SIZE;
-        const result = await tableQuery(tableName, selectColumnsFor(tableName), tableFilters(tableName), true)
-          .order('ID', { ascending: true })
-          .range(from, from + PAGE_SIZE - 1);
-        if (requestId !== tableRequestId || tableName !== activeTable) return false;
-        if (result.error) throw result.error;
-        if (result.count === null) throw new Error(`ไม่สามารถอ่านยอดรวมจาก ${tableName} ได้`);
-        const lastPage = Math.max(1, Math.ceil(result.count / PAGE_SIZE));
-        if (page > lastPage) {
-          page = lastPage;
-          return loadTable(tableName);
-        }
-        recordsByTable[tableName] = result.data || [];
-        recordCounts[tableName] = result.count;
-        return true;
+        const allRecords = Array.isArray(snap.payload) ? snap.payload : [];
+        recordsByTable.Block_Data = allRecords;
+        recordCounts.Block_Data = allRecords.length;
+        columnKeys.Block_Data = BLOCK_DATA_FIELDS;
+        saveSnapshotCache(meta.version, allRecords);
       }
 
       async function loadMemberInfo() {
-        const emailField = MEMBER_FIELDS.find((field) => normalize(field).includes('email'));
-        const emailPattern = currentUser.email.replace(/[\\%_]/g, '\\$&');
-        const { data, error } = await client
+        const { data, error, count } = await client
           .from('Member_Block')
-          .select(MEMBER_SELECT)
-          .ilike(filterColumnName(emailField), emailPattern)
-          .limit(1);
+          .select(MEMBER_SELECT, { count: 'exact' })
+          .limit(1000);
         if (error) throw error;
-        const member = data && data.length ? data[0] : null;
+        if (count === null) throw new Error('ไม่สามารถอ่านยอดรวมจาก Member_Block ได้');
+        recordCounts.Member_Block = count;
+        const fields = data && data.length ? Object.keys(data[0]) : [];
+        const emailField = fields.find((field) => normalize(field).includes('email'));
+        const member = emailField && currentUser
+          ? data.find((item) => normalize(item[emailField]) === normalize(currentUser.email))
+          : null;
         if (!member) {
           currentMemberName = '';
           byId('member-info').textContent = 'ไม่พบอีเมลนี้ใน Member_Block';
           return false;
         }
-        const fields = Object.keys(member);
         const userNameField = fields.find((field) => normalize(field) === 'username');
         currentMemberName = userNameField && member[userNameField]
           ? String(member[userNameField]).trim()
@@ -515,7 +490,6 @@
           button.textContent = `${table.name} (${countText})`;
           button.className = table.name === activeTable ? 'active' : 'secondary';
           button.addEventListener('click', async () => {
-            window.clearTimeout(searchTimer);
             activeTable = table.name;
             page = 1;
             byId('search').value = '';
@@ -527,24 +501,28 @@
         });
       }
 
-      function renderColumnFilter(filterId, columnName) {
+      function renderColumnFilter(filterId, columnName, allLabel) {
         const filter = byId(filterId);
-        const options = byId(`${filterId}-options`);
+        const selectedValue = filter.value;
         const column = columnsFor(activeTable)
           .find((availableColumn) => normalize(availableColumn).includes(normalize(columnName)));
+        filter.replaceChildren();
         filter.classList.toggle('hidden', !column);
-        options.replaceChildren();
-        if (!column) {
-          filter.value = '';
-          return null;
-        }
+        if (!column) return null;
+
+        const allOption = document.createElement('option');
+        allOption.value = '';
+        allOption.textContent = allLabel;
+        filter.appendChild(allOption);
         const values = [...new Set(records().map((record) => display(record[column])))]
           .sort((left, right) => left.localeCompare(right, 'th'));
         values.forEach((value) => {
           const option = document.createElement('option');
           option.value = value;
-          options.appendChild(option);
+          option.textContent = value;
+          filter.appendChild(option);
         });
+        filter.value = selectedValue;
         return column;
       }
 
@@ -672,13 +650,21 @@
       }
 
       function renderTable() {
-        renderColumnFilter('status-filter', 'status');
-        renderColumnFilter('blocktyp-filter', 'blocktyp');
+        const statusColumn = renderColumnFilter('status-filter', 'status', 'ทุกสถานะ');
+        const blockTypColumn = renderColumnFilter('blocktyp-filter', 'blocktyp', 'ทุกประเภท');
         renderStatusSummaries();
-        filteredRecords = records();
+        const needle = normalize(byId('search').value.trim());
+        const selectedStatus = byId('status-filter').value;
+        const selectedBlockTyp = byId('blocktyp-filter').value;
+        filteredRecords = records().filter((record) =>
+          (!selectedStatus || display(record[statusColumn]) === selectedStatus) &&
+          (!selectedBlockTyp || display(record[blockTypColumn]) === selectedBlockTyp) &&
+          (!needle || Object.values(record).some((value) => normalize(display(value)).includes(needle)))
+        );
+        page = Math.min(page, Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE)));
         const start = (page - 1) * PAGE_SIZE;
-        const visible = filteredRecords;
-        const columns = chooseColumns(activeTable);
+        const visible = filteredRecords.slice(start, start + PAGE_SIZE);
+        const columns = chooseColumns();
         const table = document.createElement('table');
         const thead = document.createElement('thead');
         const header = document.createElement('tr');
@@ -725,7 +711,7 @@
           button.className = 'secondary';
           button.textContent = 'แก้ไข';
           button.type = 'button';
-          button.addEventListener('click', () => { void openRecordForm(record); });
+          button.addEventListener('click', () => openForm(record));
           action.appendChild(button);
           tr.appendChild(action);
           tbody.appendChild(tr);
@@ -744,25 +730,22 @@
         tableWrap.replaceChildren(table);
         tableWrap.scrollTop = 0;
         fitTableViewport();
-        const totalCount = recordCounts[activeTable] || 0;
-        byId('range').textContent = totalCount
-          ? `แสดง ${start + 1}-${start + visible.length} จาก ${totalCount.toLocaleString('th-TH')} รายการ`
+        byId('range').textContent = filteredRecords.length
+          ? `แสดง ${start + 1}-${Math.min(start + PAGE_SIZE, filteredRecords.length)} จาก ${filteredRecords.length.toLocaleString('th-TH')} รายการ`
           : '0 รายการ';
         byId('previous').disabled = page <= 1;
-        byId('next').disabled = start + visible.length >= totalCount;
+        byId('next').disabled = page * PAGE_SIZE >= filteredRecords.length;
         renderTabs();
       }
 
       async function refreshActiveTable() {
-        const tableName = activeTable;
-        setStatus(`กำลังโหลด ${tableName} จาก Supabase...`);
+        setStatus(`กำลังโหลด ${activeTable} จาก Supabase...`);
         renderTableLoading();
         try {
-          const loaded = await loadTable(tableName);
-          if (!loaded || tableName !== activeTable) return;
+          await loadTable(activeTable, true);
           renderTable();
           byId('message').classList.add('hidden');
-          setStatus(`โหลด ${recordCounts[tableName].toLocaleString('th-TH')} รายการจาก ${tableName} แล้ว`);
+          setStatus(`โหลด ${records().length.toLocaleString('th-TH')} รายการจาก ${activeTable} แล้ว`);
         } catch (error) {
           showMessage(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
           setStatus(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
@@ -785,13 +768,13 @@
         setStatus('กำลังโหลดข้อมูล...');
         try {
           await loadTable(activeTable);
+          renderTable();
+          byId('message').classList.add('hidden');
+          setStatus('');
         } catch (error) {
           showMessage(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
-          return;
+          throw error;
         }
-        renderTable();
-        byId('message').classList.add('hidden');
-        setStatus('');
       }
 
       function editableFields(record) {
@@ -831,24 +814,6 @@
         const month = String(today.getMonth() + 1).padStart(2, '0');
         const day = String(today.getDate()).padStart(2, '0');
         return `${year}-${month}-${day}`;
-      }
-
-      async function openRecordForm(record) {
-        const tableName = activeTable;
-        const selectedColumns = tableName === 'Member_Block' ? MEMBER_SELECT : BLOCK_DATA_SELECT;
-        try {
-          const { data, error } = await client
-            .from(tableName)
-            .select(selectedColumns)
-            .eq('ID', record.ID)
-            .single();
-          if (error) throw error;
-          if (!data) throw new Error('ไม่พบรายการที่ต้องการแก้ไข');
-          if (tableName !== activeTable) return;
-          openForm(data);
-        } catch (error) {
-          showMessage(`โหลดรายละเอียดรายการไม่สำเร็จ: ${errorText(error)}`, true);
-        }
       }
 
       function selectOptionsFor(column, currentValue) {
@@ -972,95 +937,62 @@
           .map((row) => row.map(quote).join(',')).join('\r\n');
       }
 
-      async function downloadCsv() {
-        const tableName = activeTable;
-        const keys = columnsFor(tableName);
-        const selectedColumns = tableName === 'Member_Block' ? MEMBER_SELECT : BLOCK_DATA_SELECT;
-        const filters = tableFilters(tableName);
-        const allRecords = [];
-        byId('export-button').disabled = true;
-        setStatus(`กำลังเตรียมส่งออก ${tableName}...`);
-        try {
-          const firstResult = await tableQuery(tableName, selectedColumns, filters, true)
-            .order('ID', { ascending: true })
-            .range(0, QUERY_SIZE - 1);
-          if (firstResult.error) throw firstResult.error;
-          if (firstResult.count === null) throw new Error(`ไม่สามารถอ่านยอดรวมจาก ${tableName} ได้`);
-          allRecords.push(...(firstResult.data || []));
-          for (let batchStart = QUERY_SIZE; batchStart < firstResult.count; batchStart += QUERY_SIZE * QUERY_BATCH_SIZE) {
-            const batchSize = Math.min(QUERY_BATCH_SIZE, Math.ceil((firstResult.count - batchStart) / QUERY_SIZE));
-            const offsets = Array.from({ length: batchSize }, (_, index) =>
-              batchStart + index * QUERY_SIZE
-            );
-            const results = await Promise.all(offsets.map((from) =>
-              tableQuery(tableName, selectedColumns, filters, false)
-                .order('ID', { ascending: true })
-                .range(from, from + QUERY_SIZE - 1)
-            ));
-            results.forEach(({ data, error }) => {
-              if (error) throw error;
-              allRecords.push(...(data || []));
-            });
-          }
-          const blob = new Blob([csvText(allRecords, keys)], { type: 'text/csv;charset=utf-8' });
-          const link = document.createElement('a');
-          link.href = URL.createObjectURL(blob);
-          link.download = `${tableName}.csv`;
-          link.click();
-          URL.revokeObjectURL(link.href);
-          setStatus(`ส่งออก ${allRecords.length.toLocaleString('th-TH')} รายการจาก ${tableName} แล้ว`);
-        } catch (error) {
-          showMessage(`ส่งออก CSV ไม่สำเร็จ: ${errorText(error)}`, true);
-          setStatus(`ส่งออก CSV ไม่สำเร็จ: ${errorText(error)}`, true);
-        } finally {
-          byId('export-button').disabled = !records().length;
-        }
+      function downloadCsv() {
+        const keys = columnsFor(activeTable);
+        const blob = new Blob([csvText(records(), keys)], { type: 'text/csv;charset=utf-8' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = `${activeTable}.csv`;
+        link.click();
+        URL.revokeObjectURL(link.href);
       }
 
       async function saveRecord(event) {
         event.preventDefault();
-        const tableName = activeTable;
-        const isEditing = editingId !== null;
         const payload = {};
         byId('form-fields').querySelectorAll('[data-column]').forEach((input) => {
           payload[input.dataset.column] = input.value === '' ? null : input.value;
         });
-        if (isEditing && tableName === 'Block_Data') {
-          columnsFor(tableName).forEach((column) => {
+        if (editingId && activeTable === 'Block_Data') {
+          columnsFor(activeTable).forEach((column) => {
             if (isModifiedDateField(column)) payload[column] = currentDateValue();
             if (isModifiedUserField(column)) payload[column] = currentMemberName;
           });
         }
 
         byId('save-button').disabled = true;
-        let saved = false;
         try {
           let result;
-          if (isEditing) {
-            result = await client.from(tableName).update(payload).eq('ID', editingId).select();
+          if (editingId) {
+            result = await client.from(activeTable).update(payload).eq('ID', editingId).select();
           } else {
-            result = await client.from(tableName).insert(payload).select();
+            result = await client.from(activeTable).insert(payload).select();
           }
           if (result.error) throw result.error;
           if (!result.data || !result.data.length) {
             throw new Error('ไม่มีรายการถูกบันทึก ตรวจสอบ RLS policy และสิทธิ์ของบัญชี');
           }
-          saved = true;
-          closeForm();
-          if (!isEditing) {
-            byId('search').value = '';
-            byId('status-filter').value = '';
-            byId('blocktyp-filter').value = '';
-            page = 1;
+          const savedRecord = result.data[0];
+          const tableRecords = recordsByTable[activeTable];
+          if (editingId) {
+            const index = tableRecords.findIndex((record) => String(record.ID) === String(editingId));
+            if (index >= 0) {
+              tableRecords[index] = savedRecord;
+            } else {
+              tableRecords.push(savedRecord);
+            }
+          } else {
+            tableRecords.push(savedRecord);
+            page = Math.ceil(tableRecords.length / PAGE_SIZE);
           }
-          const loaded = await loadTable(tableName);
-          if (!loaded || tableName !== activeTable) return;
-          renderTable();
+          recordCounts[activeTable] = tableRecords.length;
+          if (activeTable === 'Block_Data') clearSnapshotCache();
+          closeForm();
           byId('message').classList.add('hidden');
-          setStatus(`บันทึกแล้ว · ${recordCounts[tableName].toLocaleString('th-TH')} รายการใน ${tableName}`);
+          renderTable();
+          setStatus(`บันทึกแล้ว · ${tableRecords.length.toLocaleString('th-TH')} รายการใน ${activeTable}`);
         } catch (error) {
-          const prefix = saved ? 'บันทึกแล้ว แต่โหลดข้อมูลใหม่ไม่สำเร็จ' : 'บันทึกไม่สำเร็จ';
-          showMessage(`${prefix}: ${errorText(error)}`, true);
+          showMessage(`บันทึกไม่สำเร็จ: ${errorText(error)}`, true);
         } finally {
           byId('save-button').disabled = false;
         }
@@ -1075,7 +1007,6 @@
         }
 
         byId('delete-button').disabled = true;
-        let deleted = false;
         try {
           const result = await client.from(tableName)
             .delete()
@@ -1085,18 +1016,16 @@
           if (!result.data || !result.data.length) {
             throw new Error('ไม่มีรายการถูกลบ ตรวจสอบ RLS policy และสิทธิ์ของบัญชี');
           }
-          deleted = true;
-          const remainingCount = Math.max(0, (recordCounts[tableName] || 1) - 1);
-          page = Math.min(page, Math.max(1, Math.ceil(remainingCount / PAGE_SIZE)));
+          const tableRecords = recordsByTable[tableName];
+          recordsByTable[tableName] = tableRecords.filter((record) => String(record.ID) !== String(id));
+          recordCounts[tableName] = recordsByTable[tableName].length;
+          if (tableName === 'Block_Data') clearSnapshotCache();
           closeForm();
-          const loaded = await loadTable(tableName);
-          if (!loaded || tableName !== activeTable) return;
-          renderTable();
           byId('message').classList.add('hidden');
+          renderTable();
           setStatus(`ลบรายการ #${id} แล้ว · ${recordCounts[tableName].toLocaleString('th-TH')} รายการใน ${tableName}`);
         } catch (error) {
-          const prefix = deleted ? 'ลบรายการแล้ว แต่โหลดข้อมูลใหม่ไม่สำเร็จ' : 'ลบไม่สำเร็จ';
-          showMessage(`${prefix}: ${errorText(error)}`, true);
+          showMessage(`ลบไม่สำเร็จ: ${errorText(error)}`, true);
         } finally {
           byId('delete-button').disabled = false;
         }
@@ -1127,29 +1056,16 @@
       });
 
       byId('logout-button').addEventListener('click', signOut);
-      const scheduleTableSearch = () => {
-        window.clearTimeout(searchTimer);
-        searchTimer = window.setTimeout(() => {
-          page = 1;
-          void refreshActiveTable();
-        }, 300);
-      };
-      byId('search').addEventListener('input', scheduleTableSearch);
-      byId('status-filter').addEventListener('input', scheduleTableSearch);
-      byId('blocktyp-filter').addEventListener('input', scheduleTableSearch);
+      byId('search').addEventListener('input', () => { page = 1; renderTable(); });
+      byId('status-filter').addEventListener('change', () => { page = 1; renderTable(); });
+      byId('blocktyp-filter').addEventListener('change', () => { page = 1; renderTable(); });
       window.addEventListener('resize', fitTableViewport);
       byId('add-button').addEventListener('click', () => openForm(null));
       byId('refresh-button').addEventListener('click', () => { void refreshActiveTable(); });
-      byId('export-button').addEventListener('click', () => { void downloadCsv(); });
+      byId('export-button').addEventListener('click', downloadCsv);
       byId('delete-button').addEventListener('click', () => { void deleteRecord(); });
-      byId('previous').addEventListener('click', () => {
-        page = Math.max(1, page - 1);
-        void refreshActiveTable();
-      });
-      byId('next').addEventListener('click', () => {
-        page++;
-        void refreshActiveTable();
-      });
+      byId('previous').addEventListener('click', () => { page = Math.max(1, page - 1); renderTable(); });
+      byId('next').addEventListener('click', () => { page++; renderTable(); });
       byId('cancel-button').addEventListener('click', closeForm);
       byId('edit-form').addEventListener('submit', (event) => { void saveRecord(event); });
       byId('modal').addEventListener('click', (event) => {
@@ -1166,17 +1082,8 @@
         client.auth.onAuthStateChange((event, session) => {
           if (event === 'SIGNED_OUT' || !session) {
             currentUser = null;
-            currentMemberName = '';
-            recordsByTable = { Block_Data: [], Member_Block: [] };
-            recordCounts = { Block_Data: null, Member_Block: null };
-            columnKeys = { Block_Data: [], Member_Block: [] };
-            filteredRecords = [];
-            page = 1;
             byId('app-panel').classList.add('hidden');
             byId('header-userbar').classList.add('hidden');
-            byId('user-email').textContent = '';
-            byId('member-info').textContent = '';
-            byId('table-wrap').replaceChildren();
             byId('login-panel').classList.remove('hidden');
             setStatus('กรุณาเข้าสู่ระบบ');
           }
@@ -1188,30 +1095,14 @@
           return;
         }
         if (data.session) {
-          let user;
           try {
-            const { data: userData, error: userError } = await client.auth.getUser();
-            if (userError) throw userError;
-            if (!userData.user) throw new Error('ไม่พบข้อมูลผู้ใช้ใน session');
-            user = userData.user;
-          } catch (authError) {
-            byId('login-panel').classList.remove('hidden');
-            setStatus(`ยืนยัน session ไม่สำเร็จ กรุณาเข้าสู่ระบบใหม่: ${errorText(authError)}`, true);
-            return;
-          }
-          try {
-            await showAuthenticatedApp(user);
-          } catch (appError) {
-            setStatus(`โหลดข้อมูลหลังเข้าสู่ระบบไม่สำเร็จ: ${errorText(appError)}`, true);
+            await showAuthenticatedApp(data.session.user);
+          } catch (loadError) {
+            setStatus(`โหลดข้อมูลหลังเข้าสู่ระบบไม่สำเร็จ: ${errorText(loadError)}`, true);
           }
         } else {
           byId('login-panel').classList.remove('hidden');
-          try {
-            await preloadPublicUsersConfig();
-            setStatus('กรุณาเข้าสู่ระบบด้วยบัญชีที่ได้รับเชิญใน Supabase Auth');
-          } catch (configError) {
-            setStatus(`โหลดการตั้งค่าก่อนเข้าสู่ระบบไม่สำเร็จ: ${errorText(configError)}`, true);
-          }
+          setStatus('กรุณาเข้าสู่ระบบด้วยบัญชีที่ได้รับเชิญใน Supabase Auth');
         }
       })();
     })();
