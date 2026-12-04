@@ -450,23 +450,27 @@
       }
 
       async function loadMemberInfo() {
-        const { data, error, count } = await client
+        if (!currentUser || !currentUser.email) {
+          currentMemberName = '';
+          byId('member-info').textContent = 'ไม่พบอีเมลผู้ใช้งาน';
+          return false;
+        }
+
+        const { data: member, error, count } = await client
           .from('Member_Block')
           .select(MEMBER_SELECT, { count: 'exact' })
-          .limit(1000);
+          .ilike('E-Mail', currentUser.email.trim())
+          .maybeSingle();
         if (error) throw error;
-        if (count === null) throw new Error('ไม่สามารถอ่านยอดรวมจาก Member_Block ได้');
-        recordCounts.Member_Block = count;
-        const fields = data && data.length ? Object.keys(data[0]) : [];
-        const emailField = fields.find((field) => normalize(field).includes('email'));
-        const member = emailField && currentUser
-          ? data.find((item) => normalize(item[emailField]) === normalize(currentUser.email))
-          : null;
+        if (count !== null) recordCounts.Member_Block = count;
+
         if (!member) {
           currentMemberName = '';
           byId('member-info').textContent = 'ไม่พบอีเมลนี้ใน Member_Block';
           return false;
         }
+
+        const fields = Object.keys(member);
         const userNameField = fields.find((field) => normalize(field) === 'username');
         currentMemberName = userNameField && member[userNameField]
           ? String(member[userNameField]).trim()
