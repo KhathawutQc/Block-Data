@@ -521,7 +521,7 @@
             byId('search').value = '';
             byId('status-filter').value = '';
             byId('blocktyp-filter').value = '';
-            await refreshActiveTable();
+            await refreshActiveTable(false);
           });
           nav.appendChild(button);
         });
@@ -764,11 +764,11 @@
         renderTabs();
       }
 
-      async function refreshActiveTable() {
+      async function refreshActiveTable(forceRefresh = false) {
         setStatus(`กำลังโหลด ${activeTable} จาก Supabase...`);
         renderTableLoading();
         try {
-          await loadTable(activeTable, true);
+          await loadTable(activeTable, forceRefresh);
           renderTable();
           byId('message').classList.add('hidden');
           setStatus(`โหลด ${records().length.toLocaleString('th-TH')} รายการจาก ${activeTable} แล้ว`);
@@ -1087,7 +1087,7 @@
       byId('blocktyp-filter').addEventListener('change', () => { page = 1; renderTable(); });
       window.addEventListener('resize', fitTableViewport);
       byId('add-button').addEventListener('click', () => openForm(null));
-      byId('refresh-button').addEventListener('click', () => { void refreshActiveTable(); });
+      byId('refresh-button').addEventListener('click', () => { void refreshActiveTable(true); });
       byId('export-button').addEventListener('click', downloadCsv);
       byId('delete-button').addEventListener('click', () => { void deleteRecord(); });
       byId('previous').addEventListener('click', () => { page = Math.max(1, page - 1); renderTable(); });
