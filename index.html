@@ -393,24 +393,20 @@
         }
       }
 
-      async function sbFetch(path, options = {}) {
-        const { data: { session }, error: sessionError } = await client.auth.getSession();
-        if (sessionError) throw sessionError;
-        const token = session ? session.access_token : SUPABASE_PUBLISHABLE_KEY;
-        const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-          ...options,
-          headers: {
-            apikey: SUPABASE_PUBLISHABLE_KEY,
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-            ...(options.headers || {})
-          }
-        });
-        if (!response.ok) {
-          const responseText = await response.text();
-          throw new Error(`HTTP ${response.status}${responseText ? `: ${responseText}` : ''}`);
+      async function loadSnapshotMetas() {
+        const { data: metas, error } = await client
+          .from('block_snapshot')
+          .select('id, version')
+          .order('id', { ascending: true });
+        if (error) throw error;
+        if (!Array.isArray(metas) || !metas.length) {
+          throw new Error('ไม่พบข้อมูล Chunk ใน block_snapshot');
         }
-        return response.json();
+        return metas;
+      }
+
+      function snapshotVersion(metas) {
+        return JSON.stringify(metas.map((meta) => [meta.id, meta.version]));
       }
 
       async function loadTable(tableName, forceRefresh = false) {
@@ -426,12 +422,8 @@
           return;
         }
 
-        const { data: meta, error: metaError } = await client
-          .from('block_snapshot')
-          .select('version, updated_at')
-          .eq('id', 1)
-          .single();
-        if (metaError) throw metaError;
+        const metas = await loadSnapshotMetas();
+        const latestVersion = snapshotVersion(metas);
 
         let cachedVersion = null;
         let cachedPayload = null;
@@ -442,7 +434,7 @@
           console.warn('ไม่สามารถอ่าน Cache จาก localStorage ได้:', storageError);
         }
 
-        if (!forceRefresh && cachedVersion && Number(cachedVersion) === Number(meta.version) && cachedPayload) {
+        if (!forceRefresh && cachedVersion === latestVersion && cachedPayload) {
           try {
             const parsed = JSON.parse(cachedPayload);
             if (Array.isArray(parsed)) {
@@ -457,18 +449,24 @@
           }
         }
 
-        const { data: snap, error: snapError } = await client
-          .from('block_snapshot')
-          .select('payload')
-          .eq('id', 1)
-          .single();
-        if (snapError) throw snapError;
+        const allRecords = [];
+        for (const meta of metas) {
+          const { data: chunk, error: chunkError } = await client
+            .from('block_snapshot')
+            .select('payload')
+            .eq('id', meta.id)
+            .single();
+          if (chunkError) throw chunkError;
+          if (!chunk || !Array.isArray(chunk.payload)) {
+            throw new Error(`ข้อมูล payload ของ Chunk ${meta.id} ไม่ถูกต้อง`);
+          }
+          allRecords.push(...chunk.payload);
+        }
 
-        const allRecords = Array.isArray(snap.payload) ? snap.payload : [];
         recordsByTable.Block_Data = allRecords;
         recordCounts.Block_Data = allRecords.length;
         columnKeys.Block_Data = BLOCK_DATA_FIELDS;
-        saveSnapshotCache(meta.version, allRecords);
+        saveSnapshotCache(latestVersion, allRecords);
       }
 
       async function loadMemberInfo() {
@@ -480,7 +478,7 @@
 
         const { data: member, error, count } = await client
           .from('Member_Block')
-          .select(MEMBER_SELECT, { count: 'exact' })
+          .select('"User_Name","Section_User","Section"', { count: 'exact' })
           .ilike('E-Mail', currentUser.email.trim())
           .maybeSingle();
         if (error) throw error;
@@ -492,13 +490,8 @@
           return false;
         }
 
-        const fields = Object.keys(member);
-        const userNameField = fields.find((field) => normalize(field) === 'username');
-        currentMemberName = userNameField && member[userNameField]
-          ? String(member[userNameField]).trim()
-          : '';
-        const details = fields
-          .filter((field) => normalize(field).includes('section') || normalize(field).includes('username'))
+        currentMemberName = member.User_Name ? String(member.User_Name).trim() : '';
+        const details = ['User_Name', 'Section_User', 'Section']
           .map((field) => member[field] ? `${field}: ${member[field]}` : '')
           .filter(Boolean);
         byId('member-info').textContent = details.join(' · ');
@@ -1142,12 +1135,10 @@
 
         snapshotPollInProgress = true;
         try {
-          const meta = await sbFetch('block_snapshot?select=version&id=eq.1');
-          if (!Array.isArray(meta) || !meta[0]) {
-            throw new Error('ไม่พบ version ของ block_snapshot');
-          }
+          const metas = await loadSnapshotMetas();
+          const latestVersion = snapshotVersion(metas);
           const cachedVersion = localStorage.getItem(SNAPSHOT_VERSION_KEY);
-          if (cachedVersion === null || Number(cachedVersion) !== Number(meta[0].version)) {
+          if (cachedVersion !== latestVersion) {
             if (
               !currentUser ||
               activeTable !== 'Block_Data' ||
