@@ -275,7 +275,8 @@
       const IDB_KEY = 'block_data_v1';
       const MEMBER_CACHE_KEY = 'block_data_member_profile_v1';
       const SESSION_CACHE_KEY = 'block_data_cached_user_v1';
-      const NETWORK_TIMEOUT_MS = 8000;
+      const NETWORK_TIMEOUT_MS = 3000;
+      const SUPABASE_RETRY_DELAY_MS = 30000;
       const OMIT_FIELDS = new Set(['Created', 'Modified', 'Created By', 'Modified By', 'Item Type', 'Path']);
       const AUTO_DATE_FIELDS = new Set([
         'datein', 'dateuse', 'ปรับเปลี่ยนเมื่อ', 'modified', 'modifiedat', 'modifieddate',
@@ -301,6 +302,10 @@
       let snapshotPollWarningShown = false;
       let isOfflineMode = false;
       let memberVerifiedWithServer = false;
+      let supabaseUnavailable = !navigator.onLine;
+      let supabaseRetryAfter = 0;
+      let appLoadInProgress = false;
+      let activeRefreshInProgress = false;
 
       const byId = (id) => document.getElementById(id);
       const tableConfig = () => TABLES.find((table) => table.name === activeTable);
@@ -317,6 +322,11 @@
           msg.includes('load failed') ||
           msg.includes('timeout')
         );
+      }
+
+      function markSupabaseUnavailable() {
+        supabaseUnavailable = true;
+        supabaseRetryAfter = Date.now() + SUPABASE_RETRY_DELAY_MS;
       }
 
       function saveCachedMemberProfile(profile) {
@@ -583,7 +593,7 @@
       }
 
       async function loadTable(tableName, forceRefresh = false) {
-        if (!client) {
+        if (!client || supabaseUnavailable) {
           if (tableName === 'Member_Block') {
             const cachedSession = readCachedSession();
             if (!cachedSession || !cachedSession.email) {
@@ -607,17 +617,17 @@
         }
         if (tableName === 'Member_Block') {
           try {
-            const { data, error } = await client
-              .from('Member_Block')
-              .select(MEMBER_SELECT)
-              .order('ID', { ascending: true });
-            if (error) throw error;
-            recordsByTable.Member_Block = data || [];
+            const data = await sbFetch(
+              `Member_Block?select=${encodeURIComponent(MEMBER_SELECT)}&order=ID.asc`
+            );
+            recordsByTable.Member_Block = Array.isArray(data) ? data : [];
             recordCounts.Member_Block = recordsByTable.Member_Block.length;
             columnKeys.Member_Block = MEMBER_FIELDS;
+            supabaseUnavailable = false;
             return;
           } catch (error) {
             if (!isNetworkError(error)) throw error;
+            markSupabaseUnavailable();
             recordsByTable.Member_Block = [offlineMemberProfile(currentUser && currentUser.email)];
             recordCounts.Member_Block = 1;
             columnKeys.Member_Block = MEMBER_FIELDS;
@@ -627,12 +637,10 @@
           }
         }
         try {
-          const { data: meta, error: metaError } = await client
-            .from('block_snapshot')
-            .select('version, updated_at')
-            .eq('id', 1)
-            .single();
-          if (metaError) throw metaError;
+          const metaRows = await sbFetch('block_snapshot?select=version,updated_at&id=eq.1');
+          const meta = Array.isArray(metaRows) ? metaRows[0] : null;
+          if (!meta) throw new Error('ไม่พบข้อมูล version ใน block_snapshot');
+          supabaseUnavailable = false;
 
           const cached = await readSnapshotCache();
           if (!forceRefresh && cached && Number(cached.version) === Number(meta.version)) {
@@ -643,12 +651,9 @@
             return;
           }
 
-          const { data: snap, error: snapError } = await client
-            .from('block_snapshot')
-            .select('payload')
-            .eq('id', 1)
-            .single();
-          if (snapError) throw snapError;
+          const snapshotRows = await sbFetch('block_snapshot?select=payload&id=eq.1');
+          const snap = Array.isArray(snapshotRows) ? snapshotRows[0] : null;
+          if (!snap) throw new Error('ไม่พบข้อมูล payload ใน block_snapshot');
 
           const allRecords = Array.isArray(snap.payload) ? snap.payload : [];
           recordsByTable.Block_Data = allRecords;
@@ -658,6 +663,7 @@
           isOfflineMode = !memberVerifiedWithServer;
         } catch (error) {
           if (!isNetworkError(error)) throw error;
+          markSupabaseUnavailable();
           const cached = await readSnapshotCache();
           if (!cached || !Array.isArray(cached.payload)) {
             throw new Error('ไม่พบข้อมูล Cache และเชื่อมต่อ Supabase ไม่ได้');
@@ -679,22 +685,22 @@
         let member = null;
         let count = null;
         memberVerifiedWithServer = false;
-        if (!client) {
+        if (!client || supabaseUnavailable) {
           member = offlineMemberProfile(currentUser.email);
           isOfflineMode = true;
         } else {
           try {
-            const result = await client
-              .from('Member_Block')
-              .select(MEMBER_SELECT, { count: 'exact' })
-              .ilike('E-Mail', currentUser.email.trim())
-              .maybeSingle();
-            if (result.error) throw result.error;
-            member = result.data;
-            count = result.count;
+            const rows = await sbFetch(
+              `Member_Block?select=${encodeURIComponent(MEMBER_SELECT)}&E-Mail=ilike.${encodeURIComponent(currentUser.email.trim())}`
+            );
+            if (!Array.isArray(rows)) throw new Error('รูปแบบข้อมูล Member_Block ไม่ถูกต้อง');
+            if (rows.length > 1) throw new Error('พบอีเมลซ้ำใน Member_Block');
+            member = rows[0] || null;
             memberVerifiedWithServer = Boolean(member);
+            supabaseUnavailable = false;
           } catch (error) {
             if (!isNetworkError(error)) throw error;
+            markSupabaseUnavailable();
             member = offlineMemberProfile(currentUser.email);
             isOfflineMode = true;
           }
@@ -991,20 +997,54 @@
       }
 
       async function refreshActiveTable(forceRefresh = false) {
-        setStatus(`กำลังโหลด ${activeTable} จาก Supabase...`);
+        if (appLoadInProgress || activeRefreshInProgress) return;
+        activeRefreshInProgress = true;
+        if (
+          forceRefresh &&
+          supabaseUnavailable &&
+          Date.now() >= supabaseRetryAfter &&
+          client
+        ) {
+          supabaseUnavailable = false;
+          isOfflineMode = false;
+          let isMember;
+          try {
+            isMember = await loadMemberInfo();
+          } catch (error) {
+            activeRefreshInProgress = false;
+            showMessage(`ตรวจสอบสิทธิ์ไม่สำเร็จ: ${errorText(error)}`, true);
+            setStatus(`ตรวจสอบสิทธิ์ไม่สำเร็จ: ${errorText(error)}`, true);
+            return;
+          }
+          if (!isMember) {
+            activeRefreshInProgress = false;
+            await client.auth.signOut();
+            showMessage('อีเมลนี้ไม่มีอยู่ใน Member_Block จึงไม่ได้รับอนุญาตให้เข้าใช้งาน', true);
+            return;
+          }
+        }
+        setStatus(supabaseUnavailable
+          ? `กำลังโหลด ${activeTable} จาก Cache...`
+          : `กำลังโหลด ${activeTable} จาก Supabase...`);
         renderTableLoading();
         try {
           await loadTable(activeTable, forceRefresh);
           renderTable();
           byId('message').classList.add('hidden');
-          setStatus(`โหลด ${records().length.toLocaleString('th-TH')} รายการจาก ${activeTable} แล้ว`);
+          const source = isOfflineMode ? 'Cache · โหมดอ่านอย่างเดียว' : 'Supabase';
+          setStatus(`โหลด ${records().length.toLocaleString('th-TH')} รายการจาก ${activeTable} แล้ว (${source})`);
         } catch (error) {
           showMessage(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
           setStatus(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
+        } finally {
+          activeRefreshInProgress = false;
         }
       }
 
       async function showAuthenticatedApp(user) {
+        if (appLoadInProgress) return;
+        appLoadInProgress = true;
+        try {
         currentUser = user;
         const isMember = await loadMemberInfo();
         if (!isMember) {
@@ -1022,10 +1062,13 @@
           await loadTable(activeTable);
           renderTable();
           byId('message').classList.add('hidden');
-          setStatus('');
+          setStatus(isOfflineMode ? 'โหมดออฟไลน์ · แสดงข้อมูลจาก Cache แบบอ่านอย่างเดียว' : '');
         } catch (error) {
           showMessage(`โหลดข้อมูลไม่สำเร็จ: ${errorText(error)}`, true);
           throw error;
+        }
+        } finally {
+          appLoadInProgress = false;
         }
       }
 
@@ -1347,11 +1390,13 @@
         if (event.target === byId('modal')) closeForm();
       });
       window.addEventListener('offline', () => {
+        markSupabaseUnavailable();
         isOfflineMode = true;
         setStatus('โหมดออฟไลน์ · ใช้ข้อมูลจาก Cache');
       });
       window.addEventListener('online', () => {
-        if (currentUser && client) {
+        if (currentUser && client && Date.now() >= supabaseRetryAfter && !appLoadInProgress) {
+          supabaseUnavailable = false;
           isOfflineMode = false;
           void showAuthenticatedApp(currentUser).catch((error) => {
             setStatus(`ตรวจสอบสิทธิ์หลังกลับมาออนไลน์ไม่สำเร็จ: ${errorText(error)}`, true);
@@ -1465,6 +1510,11 @@
           }
           snapshotPollWarningShown = false;
         } catch (error) {
+          if (isNetworkError(error)) {
+            markSupabaseUnavailable();
+            isOfflineMode = true;
+            setStatus('โหมดออฟไลน์ · ใช้ข้อมูลจาก Cache แบบอ่านอย่างเดียว');
+          }
           if (!snapshotPollWarningShown) {
             console.warn('ตรวจสอบ Snapshot อัตโนมัติไม่สำเร็จ:', error);
             snapshotPollWarningShown = true;
