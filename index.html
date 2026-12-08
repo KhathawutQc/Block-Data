@@ -592,7 +592,7 @@
         return response.json();
       }
 
-      async function loadTable(tableName, forceRefresh = false) {
+      async function loadTable(tableName) {
         if (!client || supabaseUnavailable) {
           if (tableName === 'Member_Block') {
             const cachedSession = readCachedSession();
@@ -643,7 +643,7 @@
           supabaseUnavailable = false;
 
           const cached = await readSnapshotCache();
-          if (!forceRefresh && cached && Number(cached.version) === Number(meta.version)) {
+          if (cached && Number(cached.version) === Number(meta.version)) {
             recordsByTable.Block_Data = cached.payload;
             recordCounts.Block_Data = cached.payload.length;
             columnKeys.Block_Data = BLOCK_DATA_FIELDS;
@@ -753,7 +753,7 @@
             byId('search').value = '';
             byId('status-filter').value = '';
             byId('blocktyp-filter').value = '';
-            await refreshActiveTable(false);
+            await refreshActiveTable();
           });
           nav.appendChild(button);
         });
@@ -1028,7 +1028,7 @@
           : `กำลังโหลด ${activeTable} จาก Supabase...`);
         renderTableLoading();
         try {
-          await loadTable(activeTable, forceRefresh);
+          await loadTable(activeTable);
           renderTable();
           byId('message').classList.add('hidden');
           const source = isOfflineMode ? 'Cache · โหมดอ่านอย่างเดียว' : 'Supabase';
@@ -1499,7 +1499,7 @@
               activeTable !== 'Block_Data' ||
               !byId('modal').classList.contains('hidden')
             ) return;
-            await loadTable('Block_Data', true);
+            await loadTable('Block_Data');
             if (
               !currentUser ||
               activeTable !== 'Block_Data' ||
