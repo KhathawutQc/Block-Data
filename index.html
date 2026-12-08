@@ -300,6 +300,7 @@
       let snapshotPollInProgress = false;
       let snapshotPollWarningShown = false;
       let isOfflineMode = false;
+      let memberVerifiedWithServer = false;
 
       const byId = (id) => document.getElementById(id);
       const tableConfig = () => TABLES.find((table) => table.name === activeTable);
@@ -333,6 +334,23 @@
         } catch {
           return null;
         }
+      }
+
+      function readCachedSession() {
+        try {
+          const raw = localStorage.getItem(SESSION_CACHE_KEY);
+          return raw ? JSON.parse(raw) : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function offlineMemberProfile(email) {
+        const cached = readCachedMemberProfile();
+        if (cached && String(cached['E-Mail'] || '').toLowerCase() === String(email || '').trim().toLowerCase()) {
+          return cached;
+        }
+        return { 'E-Mail': email, User_Name: '' };
       }
 
       function clearCachedMemberProfile() {
@@ -567,9 +585,11 @@
       async function loadTable(tableName, forceRefresh = false) {
         if (!client) {
           if (tableName === 'Member_Block') {
-            const cachedProfile = readCachedMemberProfile();
-            if (!cachedProfile) throw new Error('ไม่พบโปรไฟล์ Member_Block ใน Cache');
-            recordsByTable.Member_Block = [cachedProfile];
+            const cachedSession = readCachedSession();
+            if (!cachedSession || !cachedSession.email) {
+              throw new Error('ไม่พบ Session ที่เคยเข้าสู่ระบบในเครื่อง');
+            }
+            recordsByTable.Member_Block = [offlineMemberProfile(cachedSession.email)];
             recordCounts.Member_Block = 1;
             columnKeys.Member_Block = MEMBER_FIELDS;
             isOfflineMode = true;
@@ -598,15 +618,12 @@
             return;
           } catch (error) {
             if (!isNetworkError(error)) throw error;
-            const cachedProfile = readCachedMemberProfile();
-            if (cachedProfile) {
-              recordsByTable.Member_Block = [cachedProfile];
-              recordCounts.Member_Block = 1;
-              columnKeys.Member_Block = MEMBER_FIELDS;
-              isOfflineMode = true;
-              return;
-            }
-            throw error;
+            recordsByTable.Member_Block = [offlineMemberProfile(currentUser && currentUser.email)];
+            recordCounts.Member_Block = 1;
+            columnKeys.Member_Block = MEMBER_FIELDS;
+            isOfflineMode = true;
+            memberVerifiedWithServer = false;
+            return;
           }
         }
         try {
@@ -622,7 +639,7 @@
             recordsByTable.Block_Data = cached.payload;
             recordCounts.Block_Data = cached.payload.length;
             columnKeys.Block_Data = BLOCK_DATA_FIELDS;
-            isOfflineMode = false;
+            isOfflineMode = !memberVerifiedWithServer;
             return;
           }
 
@@ -638,7 +655,7 @@
           recordCounts.Block_Data = allRecords.length;
           columnKeys.Block_Data = BLOCK_DATA_FIELDS;
           await saveSnapshotCache(meta.version, allRecords);
-          isOfflineMode = false;
+          isOfflineMode = !memberVerifiedWithServer;
         } catch (error) {
           if (!isNetworkError(error)) throw error;
           const cached = await readSnapshotCache();
@@ -661,27 +678,26 @@
         }
         let member = null;
         let count = null;
+        memberVerifiedWithServer = false;
         if (!client) {
-          member = readCachedMemberProfile();
+          member = offlineMemberProfile(currentUser.email);
           isOfflineMode = true;
         } else {
-        try {
-          const result = await client
-            .from('Member_Block')
-            .select(MEMBER_SELECT, { count: 'exact' })
-            .ilike('E-Mail', currentUser.email.trim())
-            .maybeSingle();
-          if (result.error) throw result.error;
-          member = result.data;
-          count = result.count;
-        } catch (error) {
-          if (!isNetworkError(error)) throw error;
-          const cached = readCachedMemberProfile();
-          if (cached && String(cached['E-Mail'] || '').toLowerCase() === currentUser.email.trim().toLowerCase()) {
-            member = cached;
+          try {
+            const result = await client
+              .from('Member_Block')
+              .select(MEMBER_SELECT, { count: 'exact' })
+              .ilike('E-Mail', currentUser.email.trim())
+              .maybeSingle();
+            if (result.error) throw result.error;
+            member = result.data;
+            count = result.count;
+            memberVerifiedWithServer = Boolean(member);
+          } catch (error) {
+            if (!isNetworkError(error)) throw error;
+            member = offlineMemberProfile(currentUser.email);
             isOfflineMode = true;
           }
-        }
         }
         if (count !== null) recordCounts.Member_Block = count;
 
@@ -690,7 +706,7 @@
           byId('member-info').textContent = 'ไม่พบอีเมลนี้ใน Member_Block';
           return false;
         }
-        saveCachedMemberProfile(member);
+        if (memberVerifiedWithServer) saveCachedMemberProfile(member);
         try {
           localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify({
             email: currentUser.email,
@@ -710,6 +726,7 @@
           .filter((field) => normalize(field).includes('section') || normalize(field).includes('username'))
           .map((field) => member[field] ? `${field}: ${member[field]}` : '')
           .filter(Boolean);
+        if (!memberVerifiedWithServer) details.push('Session เดิม · โหมดอ่านอย่างเดียว');
         byId('member-info').textContent = details.join(' · ');
         return true;
       }
@@ -1336,7 +1353,9 @@
       window.addEventListener('online', () => {
         if (currentUser && client) {
           isOfflineMode = false;
-          void refreshActiveTable(true);
+          void showAuthenticatedApp(currentUser).catch((error) => {
+            setStatus(`ตรวจสอบสิทธิ์หลังกลับมาออนไลน์ไม่สำเร็จ: ${errorText(error)}`, true);
+          });
         }
       });
 
@@ -1350,19 +1369,21 @@
           } catch {
             cachedSession = null;
           }
-          if (cachedProfile && cachedSession && cachedSession.email) {
+          if (cachedSession && cachedSession.email) {
+            const offlineProfile = offlineMemberProfile(cachedSession.email);
             isOfflineMode = true;
             currentUser = { email: cachedSession.email, id: cachedSession.id || null };
-            currentMemberName = String(cachedProfile.User_Name || cachedProfile['User_Name'] || '').trim();
+            currentMemberName = String(offlineProfile.User_Name || '').trim();
             byId('login-panel').classList.add('hidden');
             byId('app-panel').classList.remove('hidden');
             byId('header-userbar').classList.remove('hidden');
             byId('user-email').textContent = cachedSession.email;
-            byId('member-info').textContent = Object.keys(cachedProfile)
+            const offlineDetails = Object.keys(offlineProfile)
               .filter((field) => normalize(field).includes('section') || normalize(field).includes('username'))
-              .map((field) => cachedProfile[field] ? `${field}: ${cachedProfile[field]}` : '')
+              .map((field) => offlineProfile[field] ? `${field}: ${offlineProfile[field]}` : '')
               .filter(Boolean)
-              .join(' · ');
+            offlineDetails.push('Session เดิม · โหมดอ่านอย่างเดียว');
+            byId('member-info').textContent = offlineDetails.join(' · ');
             renderTabs();
             renderTableLoading();
             try {
