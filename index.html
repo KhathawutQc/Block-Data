@@ -594,7 +594,13 @@
           throw new Error(`HTTP ${response.status}${responseText ? `: ${responseText}` : ''}`);
         }
         if (response.status === 204) return null;
-        return response.json();
+        const responseText = await response.text();
+        if (!responseText.trim()) return null;
+        try {
+          return JSON.parse(responseText);
+        } catch (error) {
+          throw new Error(`Supabase ตอบกลับ JSON ไม่ถูกต้อง (HTTP ${response.status}): ${errorText(error)}`);
+        }
       }
 
       async function loadTable(tableName) {
