@@ -275,6 +275,7 @@
       const IDB_KEY = 'block_data_v1';
       const MEMBER_CACHE_KEY = 'block_data_member_profile_v1';
       const SESSION_CACHE_KEY = 'block_data_cached_user_v1';
+      const NETWORK_TIMEOUT_MS = 8000;
       const OMIT_FIELDS = new Set(['Created', 'Modified', 'Created By', 'Modified By', 'Item Type', 'Path']);
       const AUTO_DATE_FIELDS = new Set([
         'datein', 'dateuse', 'ปรับเปลี่ยนเมื่อ', 'modified', 'modifiedat', 'modifieddate',
@@ -474,6 +475,31 @@
         return error && error.message ? error.message : String(error);
       }
 
+      function fetchWithTimeout(input, init = {}) {
+        if (!window.AbortController) return window.fetch(input, init);
+        const controller = new AbortController();
+        const upstreamSignal = init.signal;
+        let timedOut = false;
+        const timeoutId = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, NETWORK_TIMEOUT_MS);
+        const abortFromUpstream = () => controller.abort();
+        if (upstreamSignal) {
+          if (upstreamSignal.aborted) abortFromUpstream();
+          else upstreamSignal.addEventListener('abort', abortFromUpstream, { once: true });
+        }
+        return window.fetch(input, { ...init, signal: controller.signal })
+          .catch((error) => {
+            if (timedOut) throw new Error(`Network request timeout after ${NETWORK_TIMEOUT_MS} ms`);
+            throw error;
+          })
+          .finally(() => {
+            window.clearTimeout(timeoutId);
+            if (upstreamSignal) upstreamSignal.removeEventListener('abort', abortFromUpstream);
+          });
+      }
+
       function normalize(value) {
         return String(value === null || value === undefined ? '' : value)
           .toLocaleLowerCase().replace(/[\s_\-().]/g, '');
@@ -522,7 +548,7 @@
         const { data: { session }, error: sessionError } = await client.auth.getSession();
         if (sessionError) throw sessionError;
         const token = session ? session.access_token : SUPABASE_PUBLISHABLE_KEY;
-        const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+        const response = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/${path}`, {
           ...options,
           headers: {
             apikey: SUPABASE_PUBLISHABLE_KEY,
@@ -1353,7 +1379,9 @@
           }
           return;
         }
-        client = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+        client = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+          global: { fetch: fetchWithTimeout }
+        });
         client.auth.onAuthStateChange((event, session) => {
           if (event === 'SIGNED_OUT' || !session) {
             currentUser = null;
