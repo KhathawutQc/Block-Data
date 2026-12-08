@@ -270,6 +270,11 @@
       const BLOCK_DATA_SELECT = BLOCK_DATA_FIELDS.map((field) => `"${field.replace(/"/g, '""')}"`).join(',');
       const SNAPSHOT_VERSION_KEY = 'block_data_snapshot_version_v1';
       const SNAPSHOT_DATA_KEY = 'block_data_snapshot_payload_v1';
+      const IDB_NAME = 'BlockDataCacheDB';
+      const IDB_STORE = 'snapshots';
+      const IDB_KEY = 'block_data_v1';
+      const MEMBER_CACHE_KEY = 'block_data_member_profile_v1';
+      const SESSION_CACHE_KEY = 'block_data_cached_user_v1';
       const OMIT_FIELDS = new Set(['Created', 'Modified', 'Created By', 'Modified By', 'Item Type', 'Path']);
       const AUTO_DATE_FIELDS = new Set([
         'datein', 'dateuse', 'ปรับเปลี่ยนเมื่อ', 'modified', 'modifiedat', 'modifieddate',
@@ -293,10 +298,144 @@
       let filteredRecords = [];
       let snapshotPollInProgress = false;
       let snapshotPollWarningShown = false;
+      let isOfflineMode = false;
 
       const byId = (id) => document.getElementById(id);
       const tableConfig = () => TABLES.find((table) => table.name === activeTable);
       const records = () => recordsByTable[activeTable];
+
+      function isNetworkError(error) {
+        const msg = errorText(error).toLowerCase();
+        return (
+          !navigator.onLine ||
+          msg.includes('failed to fetch') ||
+          msg.includes('networkerror') ||
+          msg.includes('err_timed_out') ||
+          msg.includes('err_connection') ||
+          msg.includes('load failed') ||
+          msg.includes('timeout')
+        );
+      }
+
+      function saveCachedMemberProfile(profile) {
+        try {
+          localStorage.setItem(MEMBER_CACHE_KEY, JSON.stringify(profile));
+        } catch (err) {
+          console.warn('บันทึกโปรไฟล์ลง localStorage ไม่สำเร็จ:', err);
+        }
+      }
+
+      function readCachedMemberProfile() {
+        try {
+          const raw = localStorage.getItem(MEMBER_CACHE_KEY);
+          return raw ? JSON.parse(raw) : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function clearCachedMemberProfile() {
+        try {
+          localStorage.removeItem(MEMBER_CACHE_KEY);
+          localStorage.removeItem(SESSION_CACHE_KEY);
+        } catch (err) {
+          console.warn('ล้างโปรไฟล์จาก localStorage ไม่สำเร็จ:', err);
+        }
+      }
+
+      function openCacheDB() {
+        return new Promise((resolve, reject) => {
+          if (!window.indexedDB) {
+            reject(new Error('เบราว์เซอร์ไม่รองรับ IndexedDB'));
+            return;
+          }
+          const request = window.indexedDB.open(IDB_NAME, 1);
+          request.onupgradeneeded = () => {
+            const db = request.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) {
+              db.createObjectStore(IDB_STORE);
+            }
+          };
+          request.onerror = () => reject(request.error || new Error('เปิด IndexedDB ไม่สำเร็จ'));
+          request.onsuccess = () => resolve(request.result);
+        });
+      }
+
+      async function saveSnapshotCache(version, data) {
+        try {
+          const db = await openCacheDB();
+          await new Promise((resolve, reject) => {
+            const transaction = db.transaction(IDB_STORE, 'readwrite');
+            transaction.objectStore(IDB_STORE).put({
+              version: Number(version),
+              payload: data,
+              updatedAt: new Date().toISOString()
+            }, IDB_KEY);
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+          });
+          db.close();
+        } catch (err) {
+          console.warn('บันทึก Snapshot ลง IndexedDB ไม่สำเร็จ:', err);
+        }
+        // Keep the existing localStorage payload as a compatibility fallback.
+        try {
+          localStorage.setItem(SNAPSHOT_DATA_KEY, JSON.stringify(data));
+          localStorage.setItem(SNAPSHOT_VERSION_KEY, String(version));
+        } catch (err) {
+          console.warn('พื้นที่ localStorage เต็ม ข้ามการบันทึก Cache สำรอง:', err);
+        }
+      }
+
+      async function readSnapshotCache() {
+        try {
+          const db = await openCacheDB();
+          const record = await new Promise((resolve, reject) => {
+            const transaction = db.transaction(IDB_STORE, 'readonly');
+            const request = transaction.objectStore(IDB_STORE).get(IDB_KEY);
+            request.onsuccess = () => resolve(request.result || null);
+            request.onerror = () => reject(request.error);
+          });
+          db.close();
+          if (record && Array.isArray(record.payload)) return record;
+        } catch (err) {
+          console.warn('อ่าน Snapshot จาก IndexedDB ไม่สำเร็จ:', err);
+        }
+        try {
+          const version = localStorage.getItem(SNAPSHOT_VERSION_KEY);
+          const payload = localStorage.getItem(SNAPSHOT_DATA_KEY);
+          if (payload) {
+            const parsed = JSON.parse(payload);
+            if (Array.isArray(parsed)) {
+              return { version: version === null ? null : Number(version), payload: parsed };
+            }
+          }
+        } catch (err) {
+          console.warn('อ่าน Snapshot สำรองจาก localStorage ไม่สำเร็จ:', err);
+        }
+        return null;
+      }
+
+      async function clearSnapshotCache() {
+        try {
+          const db = await openCacheDB();
+          await new Promise((resolve, reject) => {
+            const transaction = db.transaction(IDB_STORE, 'readwrite');
+            transaction.objectStore(IDB_STORE).delete(IDB_KEY);
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+          });
+          db.close();
+        } catch (err) {
+          console.warn('ล้าง Cache ใน IndexedDB ไม่สำเร็จ:', err);
+        }
+        try {
+          localStorage.removeItem(SNAPSHOT_DATA_KEY);
+          localStorage.removeItem(SNAPSHOT_VERSION_KEY);
+        } catch (err) {
+          console.warn('ล้าง Cache ใน localStorage ไม่สำเร็จ:', err);
+        }
+      }
 
       function setStatus(message, isError) {
         const isAuthenticated = !byId('header-userbar').classList.contains('hidden');
@@ -307,7 +446,11 @@
         otherStatus.textContent = '';
         otherStatus.className = `${otherStatusClass} hidden`;
         status.textContent = message;
-        status.className = isError ? `${statusClass} error` : statusClass;
+        status.className = isError
+          ? `${statusClass} error`
+          : isOfflineMode
+            ? `${statusClass} offline`
+            : statusClass;
         status.classList.toggle('hidden', !message);
       }
 
@@ -375,24 +518,6 @@
         return selected;
       }
 
-      function saveSnapshotCache(version, data) {
-        try {
-          localStorage.setItem(SNAPSHOT_DATA_KEY, JSON.stringify(data));
-          localStorage.setItem(SNAPSHOT_VERSION_KEY, String(version));
-        } catch (storageError) {
-          console.warn('พื้นที่ localStorage เต็ม ข้ามการบันทึก Cache:', storageError);
-        }
-      }
-
-      function clearSnapshotCache() {
-        try {
-          localStorage.removeItem(SNAPSHOT_DATA_KEY);
-          localStorage.removeItem(SNAPSHOT_VERSION_KEY);
-        } catch (storageError) {
-          console.warn('ไม่สามารถล้าง Cache ใน localStorage ได้:', storageError);
-        }
-      }
-
       async function sbFetch(path, options = {}) {
         const { data: { session }, error: sessionError } = await client.auth.getSession();
         if (sessionError) throw sessionError;
@@ -414,61 +539,92 @@
       }
 
       async function loadTable(tableName, forceRefresh = false) {
-        if (tableName === 'Member_Block') {
-          const { data, error } = await client
-            .from('Member_Block')
-            .select(MEMBER_SELECT)
-            .order('ID', { ascending: true });
-          if (error) throw error;
-          recordsByTable.Member_Block = data || [];
-          recordCounts.Member_Block = recordsByTable.Member_Block.length;
-          columnKeys.Member_Block = MEMBER_FIELDS;
+        if (!client) {
+          if (tableName === 'Member_Block') {
+            const cachedProfile = readCachedMemberProfile();
+            if (!cachedProfile) throw new Error('ไม่พบโปรไฟล์ Member_Block ใน Cache');
+            recordsByTable.Member_Block = [cachedProfile];
+            recordCounts.Member_Block = 1;
+            columnKeys.Member_Block = MEMBER_FIELDS;
+            isOfflineMode = true;
+            return;
+          }
+          const cached = await readSnapshotCache();
+          if (!cached || !Array.isArray(cached.payload)) {
+            throw new Error('ไม่พบข้อมูล Snapshot ใน Cache');
+          }
+          recordsByTable.Block_Data = cached.payload;
+          recordCounts.Block_Data = cached.payload.length;
+          columnKeys.Block_Data = BLOCK_DATA_FIELDS;
+          isOfflineMode = true;
           return;
         }
-
-        const { data: meta, error: metaError } = await client
-          .from('block_snapshot')
-          .select('version, updated_at')
-          .eq('id', 1)
-          .single();
-        if (metaError) throw metaError;
-
-        let cachedVersion = null;
-        let cachedPayload = null;
-        try {
-          cachedVersion = localStorage.getItem(SNAPSHOT_VERSION_KEY);
-          cachedPayload = localStorage.getItem(SNAPSHOT_DATA_KEY);
-        } catch (storageError) {
-          console.warn('ไม่สามารถอ่าน Cache จาก localStorage ได้:', storageError);
-        }
-
-        if (!forceRefresh && cachedVersion && Number(cachedVersion) === Number(meta.version) && cachedPayload) {
+        if (tableName === 'Member_Block') {
           try {
-            const parsed = JSON.parse(cachedPayload);
-            if (Array.isArray(parsed)) {
-              recordsByTable.Block_Data = parsed;
-              recordCounts.Block_Data = parsed.length;
-              columnKeys.Block_Data = BLOCK_DATA_FIELDS;
+            const { data, error } = await client
+              .from('Member_Block')
+              .select(MEMBER_SELECT)
+              .order('ID', { ascending: true });
+            if (error) throw error;
+            recordsByTable.Member_Block = data || [];
+            recordCounts.Member_Block = recordsByTable.Member_Block.length;
+            columnKeys.Member_Block = MEMBER_FIELDS;
+            return;
+          } catch (error) {
+            if (!isNetworkError(error)) throw error;
+            const cachedProfile = readCachedMemberProfile();
+            if (cachedProfile) {
+              recordsByTable.Member_Block = [cachedProfile];
+              recordCounts.Member_Block = 1;
+              columnKeys.Member_Block = MEMBER_FIELDS;
+              isOfflineMode = true;
               return;
             }
-            console.warn('ข้อมูล Cache ของ Block_Data ไม่ถูกต้อง จะโหลดจาก Server ใหม่');
-          } catch (cacheError) {
-            console.warn('อ่าน Cache ของ Block_Data ไม่สำเร็จ จะโหลดจาก Server ใหม่:', cacheError);
+            throw error;
           }
         }
+        try {
+          const { data: meta, error: metaError } = await client
+            .from('block_snapshot')
+            .select('version, updated_at')
+            .eq('id', 1)
+            .single();
+          if (metaError) throw metaError;
 
-        const { data: snap, error: snapError } = await client
-          .from('block_snapshot')
-          .select('payload')
-          .eq('id', 1)
-          .single();
-        if (snapError) throw snapError;
+          const cached = await readSnapshotCache();
+          if (!forceRefresh && cached && Number(cached.version) === Number(meta.version)) {
+            recordsByTable.Block_Data = cached.payload;
+            recordCounts.Block_Data = cached.payload.length;
+            columnKeys.Block_Data = BLOCK_DATA_FIELDS;
+            isOfflineMode = false;
+            return;
+          }
 
-        const allRecords = Array.isArray(snap.payload) ? snap.payload : [];
-        recordsByTable.Block_Data = allRecords;
-        recordCounts.Block_Data = allRecords.length;
-        columnKeys.Block_Data = BLOCK_DATA_FIELDS;
-        saveSnapshotCache(meta.version, allRecords);
+          const { data: snap, error: snapError } = await client
+            .from('block_snapshot')
+            .select('payload')
+            .eq('id', 1)
+            .single();
+          if (snapError) throw snapError;
+
+          const allRecords = Array.isArray(snap.payload) ? snap.payload : [];
+          recordsByTable.Block_Data = allRecords;
+          recordCounts.Block_Data = allRecords.length;
+          columnKeys.Block_Data = BLOCK_DATA_FIELDS;
+          await saveSnapshotCache(meta.version, allRecords);
+          isOfflineMode = false;
+        } catch (error) {
+          if (!isNetworkError(error)) throw error;
+          const cached = await readSnapshotCache();
+          if (!cached || !Array.isArray(cached.payload)) {
+            throw new Error('ไม่พบข้อมูล Cache และเชื่อมต่อ Supabase ไม่ได้');
+          }
+          recordsByTable.Block_Data = cached.payload;
+          recordCounts.Block_Data = cached.payload.length;
+          columnKeys.Block_Data = BLOCK_DATA_FIELDS;
+          isOfflineMode = true;
+          showMessage('โหมดออฟไลน์: แสดงข้อมูลล่าสุดจาก IndexedDB เท่านั้น การแก้ไขและบันทึกถูกปิดไว้', true);
+        }
       }
 
       async function loadMemberInfo() {
@@ -477,19 +633,46 @@
           byId('member-info').textContent = 'ไม่พบอีเมลผู้ใช้งาน';
           return false;
         }
-
-        const { data: member, error, count } = await client
-          .from('Member_Block')
-          .select(MEMBER_SELECT, { count: 'exact' })
-          .ilike('E-Mail', currentUser.email.trim())
-          .maybeSingle();
-        if (error) throw error;
+        let member = null;
+        let count = null;
+        if (!client) {
+          member = readCachedMemberProfile();
+          isOfflineMode = true;
+        } else {
+        try {
+          const result = await client
+            .from('Member_Block')
+            .select(MEMBER_SELECT, { count: 'exact' })
+            .ilike('E-Mail', currentUser.email.trim())
+            .maybeSingle();
+          if (result.error) throw result.error;
+          member = result.data;
+          count = result.count;
+        } catch (error) {
+          if (!isNetworkError(error)) throw error;
+          const cached = readCachedMemberProfile();
+          if (cached && String(cached['E-Mail'] || '').toLowerCase() === currentUser.email.trim().toLowerCase()) {
+            member = cached;
+            isOfflineMode = true;
+          }
+        }
+        }
         if (count !== null) recordCounts.Member_Block = count;
 
         if (!member) {
           currentMemberName = '';
           byId('member-info').textContent = 'ไม่พบอีเมลนี้ใน Member_Block';
           return false;
+        }
+        saveCachedMemberProfile(member);
+        try {
+          localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify({
+            email: currentUser.email,
+            id: currentUser.id || null,
+            cachedAt: new Date().toISOString()
+          }));
+        } catch (err) {
+          console.warn('บันทึก session แบบออฟไลน์ไม่สำเร็จ:', err);
         }
 
         const fields = Object.keys(member);
@@ -856,6 +1039,10 @@
       }
 
       function openForm(record) {
+        if (isOfflineMode) {
+          showMessage('โหมดออฟไลน์: ข้อมูลเป็นแบบอ่านอย่างเดียว', true);
+          return;
+        }
         editingId = record ? record.ID : null;
         const isBlockDataAdd = activeTable === 'Block_Data' && !record;
         const fields = editableFields(record);
@@ -975,6 +1162,10 @@
 
       async function saveRecord(event) {
         event.preventDefault();
+        if (isOfflineMode) {
+          showMessage('โหมดออฟไลน์: ไม่สามารถบันทึกหรือแก้ไขข้อมูลได้ กรุณาเชื่อมต่อ Supabase แล้วลองใหม่', true);
+          return;
+        }
         const payload = {};
         byId('form-fields').querySelectorAll('[data-column]').forEach((input) => {
           payload[input.dataset.column] = input.value === '' ? null : input.value;
@@ -1026,6 +1217,10 @@
 
       async function deleteRecord() {
         if (editingId === null) return;
+        if (isOfflineMode) {
+          showMessage('โหมดออฟไลน์: ไม่สามารถลบข้อมูลได้ กรุณาเชื่อมต่อ Supabase แล้วลองใหม่', true);
+          return;
+        }
         const id = editingId;
         const tableName = activeTable;
         if (!window.confirm(`ยืนยันลบรายการ #${id} จาก ${tableName} หรือไม่? การลบไม่สามารถย้อนกลับได้`)) {
@@ -1058,6 +1253,17 @@
       }
 
       function signOut() {
+        clearCachedMemberProfile();
+        isOfflineMode = false;
+        if (!client) {
+          currentUser = null;
+          currentMemberName = '';
+          byId('app-panel').classList.add('hidden');
+          byId('header-userbar').classList.add('hidden');
+          byId('login-panel').classList.remove('hidden');
+          setStatus('กรุณาเข้าสู่ระบบ');
+          return;
+        }
         client.auth.signOut().then(({ error }) => {
           if (error) setStatus(`ออกจากระบบไม่สำเร็จ: ${error.message}`, true);
         });
@@ -1097,17 +1303,62 @@
       byId('modal').addEventListener('click', (event) => {
         if (event.target === byId('modal')) closeForm();
       });
+      window.addEventListener('offline', () => {
+        isOfflineMode = true;
+        setStatus('โหมดออฟไลน์ · ใช้ข้อมูลจาก Cache');
+      });
+      window.addEventListener('online', () => {
+        if (currentUser && client) {
+          isOfflineMode = false;
+          void refreshActiveTable(true);
+        }
+      });
 
       (async function initialize() {
         if (!window.supabase) {
-          setStatus('โหลด Supabase client ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ต', true);
-          byId('login-panel').classList.remove('hidden');
+          const cachedProfile = readCachedMemberProfile();
+          let cachedSession = null;
+          try {
+            const raw = localStorage.getItem(SESSION_CACHE_KEY);
+            cachedSession = raw ? JSON.parse(raw) : null;
+          } catch {
+            cachedSession = null;
+          }
+          if (cachedProfile && cachedSession && cachedSession.email) {
+            isOfflineMode = true;
+            currentUser = { email: cachedSession.email, id: cachedSession.id || null };
+            currentMemberName = String(cachedProfile.User_Name || cachedProfile['User_Name'] || '').trim();
+            byId('login-panel').classList.add('hidden');
+            byId('app-panel').classList.remove('hidden');
+            byId('header-userbar').classList.remove('hidden');
+            byId('user-email').textContent = cachedSession.email;
+            byId('member-info').textContent = Object.keys(cachedProfile)
+              .filter((field) => normalize(field).includes('section') || normalize(field).includes('username'))
+              .map((field) => cachedProfile[field] ? `${field}: ${cachedProfile[field]}` : '')
+              .filter(Boolean)
+              .join(' · ');
+            renderTabs();
+            renderTableLoading();
+            try {
+              await loadTable(activeTable);
+              renderTable();
+              setStatus('โหมดออฟไลน์ · ใช้ข้อมูลล่าสุดที่เก็บไว้ในเครื่อง', false);
+            } catch (offlineError) {
+              showMessage(`ไม่มีข้อมูล Cache สำหรับใช้งานออฟไลน์: ${errorText(offlineError)}`, true);
+              setStatus('โหมดออฟไลน์ · ไม่พบข้อมูล Cache', true);
+            }
+          } else {
+            setStatus('โหลด Supabase client ไม่สำเร็จ และไม่พบข้อมูลล็อกอินในเครื่อง', true);
+            byId('login-panel').classList.remove('hidden');
+          }
           return;
         }
         client = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
         client.auth.onAuthStateChange((event, session) => {
           if (event === 'SIGNED_OUT' || !session) {
             currentUser = null;
+            clearCachedMemberProfile();
+            isOfflineMode = false;
             byId('app-panel').classList.add('hidden');
             byId('header-userbar').classList.add('hidden');
             byId('login-panel').classList.remove('hidden');
@@ -1134,6 +1385,7 @@
 
       window.setInterval(async () => {
         if (
+          isOfflineMode ||
           snapshotPollInProgress ||
           !currentUser ||
           activeTable !== 'Block_Data' ||
